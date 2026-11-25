@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: "Microsoft JhengHei", Arial, sans-serif; background: #f8e8e8; margin: 0; padding: 16px; color: #202124; }
+    .container { max-width: 640px; margin: 0 auto; padding-bottom: 70px; }
+    .card { background: #fff; border-radius: 8px; padding: 20px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); border-top: 8px solid #d93025; }
+    .card.normal { border-top: none; }
+    h1 { font-size: 22px; margin: 0 0 12px 0; }
+    .info-box { background: #fff8e1; padding: 12px; border-radius: 6px; font-size: 14px; line-height: 1.6; border-left: 4px solid #fbbc04; }
+    .bank-box { background: #e8f0fe; padding: 12px; border-radius: 6px; font-size: 14px; font-weight: bold; color: #1967d2; margin-top: 10px; }
+    label.field-label { display: block; font-weight: bold; margin-bottom: 8px; font-size: 15px; }
+    .req { color: #d93025; }
+    input[type="text"], input[type="number"], input[type="email"], select, textarea {
+      width: 100%; padding: 10px; border: 1px solid #dadce0; border-radius: 4px; font-size: 15px; box-sizing: border-box;
+    }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+    /* 週曆總表樣式 */
+    .cal-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; text-align: center; }
+    .cal-table th { background: #1a237e; color: #fff; padding: 6px 2px; border: 1px solid #999; }
+    .cal-date { background: #29b6f6; color: #fff; font-weight: bold; padding: 4px; border: 1px solid #999; }
+    .cal-vendor { background: #ffff00; font-weight: bold; padding: 4px; border: 1px solid #999; }
+    .cal-item { padding: 6px 2px; border: 1px solid #999; background: #fff; }
+    .cal-price { padding: 4px; border: 1px solid #999; font-weight: bold; background: #fff; }
+    .cal-meal + .cal-meal { border-top: 1px dashed #bbb; margin-top: 3px; padding-top: 3px; }
+    .cal-holiday { background: #fce4ec; color: #d93025; font-weight: bold; border: 1px solid #999; }
+
+    /* 每日餐點 Radio Button 區塊 */
+    .menu-item-box { padding: 14px 0; border-bottom: 1px solid #eee; }
+    .menu-item-box:last-child { border-bottom: none; }
+    .menu-header { margin-bottom: 10px; }
+    .menu-title { font-weight: bold; font-size: 16px; color: #202124; }
+    .menu-sub { color: #1967d2; font-weight: bold; font-size: 14px; margin-left: 6px; }
+    
+    /* 選項排列：一種餐點時「不訂餐｜餐點」同一行；多種餐點時「不訂餐」一行，餐點另起新行，一行最多 3 項 */
+    .radio-group { display: flex; flex-direction: column; gap: 8px; }
+    .opt-row { display: grid; gap: 8px; }
+    .opt-row .radio-option { min-width: 0; box-sizing: border-box; flex-wrap: wrap; row-gap: 6px; }
+    .opt-row .radio-option .qty-wrap { flex-basis: 100%; padding-left: 22px; }   /* 份數固定在名稱下一行 */
+    .radio-option {
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 10px 6px; border: 1.5px solid #dadce0; border-radius: 6px;
+      cursor: pointer; font-size: 14px; background: #fafafa; transition: all 0.15s;
+      user-select: none;
+    }
+    .radio-option:hover { background: #f1f3f4; }
+    .radio-option input[type="checkbox"], .radio-option input[type="radio"] { accent-color: #d93025; width: 16px; height: 16px; margin: 0; cursor: pointer; flex: none; }
+    .radio-option.selected { border-color: #d93025; background: #fce8e6; font-weight: bold; color: #b31412; }
+    .radio-option.selected-none { border-color: #5f6368; background: #e8eaed; font-weight: bold; color: #3c4043; }
+
+    .total-bar { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); width: calc(100% - 32px); max-width: 600px; background: #202124; color: #fff; padding: 14px 20px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 4px 12px rgba(0,0,0,0.3); z-index: 99; box-sizing: border-box; }
+    .total-price { font-size: 24px; font-weight: bold; color: #fdd663; }
+    .btn-submit { background: #d93025; color: #fff; border: none; padding: 12px 22px; font-size: 16px; font-weight: bold; border-radius: 6px; cursor: pointer; }
+    .btn-submit:disabled { background: #9aa0a6; }
+    .cal-table { table-layout: fixed; } /* 5 欄等寬 */
+    #loading, #unauthorized, #success-msg { text-align: center; padding: 40px 20px; }
+    .radio-option { justify-content: flex-start; }
+    .radio-option .opt-name { flex: 1 1 0; min-width: 0; text-align: left; overflow-wrap: anywhere; }   /* 名稱完整顯示，太長時自動換行 */
+    .qty-wrap { display: flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
+    .qty-input { width: 46px !important; padding: 4px 2px !important; text-align: center; }
+    .menu-item-box.invalid .radio-group { outline: 2px solid #d93025; outline-offset: 4px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div id="loading" class="card">載入訂餐資料中 ...</div>
+
+  <div id="unauthorized" class="card" style="display:none;">
+    <h2 style="color:#d93025;">⛔ 無法存取此訂餐表單</h2>
+    <p>您目前登入的 Google 帳號為：<strong id="unauth-email"></strong></p>
+    <p>此帳號尚未登記在夜自習 LINE 群組名單中。請切換為已登記的家長 Gmail 帳號，或聯繫訂餐組志工協助新增。</p>
+  </div>
+
+  <form id="order-form" style="display:none;" onsubmit="handleFormSubmit(event)">
+    <div class="card">
+      <h1 id="form-title">載入中...</h1>
+      <!-- 內容取自「設定」分頁的「其他說明」，換行與儲存格相同 -->
+      <div class="info-box" id="form-info" style="white-space: pre-wrap; display:none;"></div>
+    </div>
+
+    <div class="card normal">
+      <label class="field-label" style="font-size:17px;">📅 本期餐點一覽表</label>
+      <div id="calendar-preview" style="overflow-x:auto;"></div>
+    </div>
+
+    <div class="card normal">
+      <label class="field-label">登入帳號</label>
+      <input type="text" id="email" readonly style="background:#f1f3f4; color:#5f6368;">
+      <div class="grid-3" style="margin-top:14px;">
+        <div>
+          <label class="field-label">班級 <span class="req">*</span></label>
+          <input type="text" id="className" inputmode="numeric" maxlength="3"
+            placeholder="例:902" autocomplete="off" required
+            oninput="this.value = this.value.replace(/[^0-9]/g, ''); this.setCustomValidity('')" onblur="checkClass(this)">
+        </div>
+        <div>
+          <label class="field-label">座號 <span class="req">*</span></label>
+          <input type="text" id="seatNo" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="3"
+            placeholder="例:4" autocomplete="off" required
+            oninput="this.value = this.value.replace(/[^0-9]/g, '').replace(/^0+/, '')">
+        </div>
+        <div>
+          <label class="field-label">學生姓名</label>
+          <input type="text" id="studentName" maxlength="20" autocomplete="off">
+        </div>
+      </div>
+    </div>
+
+    <div class="card normal">
+      <label class="field-label" style="font-size:17px; border-bottom:2px solid #d93025; padding-bottom:8px;">🍱 每日餐點選擇（每日皆為必選）</label>
+      <div id="menu-list"></div>
+    </div>
+
+    <div class="card normal">
+      <div class="bank-box" id="form-bank" style="margin: 0 0 14px 0;"></div>
+      <div style="display:grid; grid-template-columns: 1fr; gap:12px;">
+        <div>
+          <label class="field-label">匯款帳號後五碼 <span class="req">*</span></label>
+          <input type="text" id="lastFive" inputmode="numeric" maxlength="5" pattern="[0-9]{5}" placeholder="請輸入5位數字"
+            autocomplete="off" required title="請輸入 5 位數字（可以 0 開頭）"
+            oninput="onDigitsInput(this, event)" oncompositionend="onDigitsInput(this)" onkeydown="qtyKeyDown(event)">
+        </div>
+      </div>
+      <div style="margin-top:14px;">
+        <label class="field-label">備註欄</label>
+        <textarea id="note" rows="2" placeholder=""></textarea>
+      </div>
+    </div>
+
+    <div class="total-bar">
+      <div>
+        <div style="font-size:12px; color:#bdc1c6;">本期應匯款總金額</div>
+        <div class="total-price">$<span id="display-total">0</span></div>
+      </div>
+      <button type="submit" class="btn-submit" id="submit-btn">確認送出</button>
+    </div>
+  </form>
+
+  <div id="success-msg" class="card" style="display:none;">
+    <h2 style="color:#188038;">✅ 訂餐登記已完成！</h2>
+    <p>系統已記錄您的訂單，並寄送一份明細副本至您的信箱。</p>
+    <p id="mail-warn" style="color:#d93025; display:none;"></p>
+    <div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap; margin-top:20px;">
+      <button type="button" class="btn-submit" style="background:#5f6368;" onclick="closeWindow()">關閉視窗</button>
+      <button type="button" class="btn-submit" style="background:#1967d2;" onclick="backToForm()">回到表單</button>
+    </div>
+    <p id="close-hint" style="color:#5f6368; font-size:14px; display:none;">瀏覽器不允許網頁自行關閉，請直接關閉此分頁或視窗。</p>
+  </div>
+</div>
+
+<script>
+  let menuData = [];
+  let dayGroups = [];   // 依日期分組：[{ date, vendor, items: [menuData 索引] }]
+  let formTitle = '';
+  let maxQty = 10;      // 每項餐點每天最多份數（由後端 MAX_QTY 帶入）
+  let classMin = 901, classMax = 915;   // 班級範圍（由後端 CLASS_MIN / CLASS_MAX 帶入）
+
+  // 只留半形數字（全形數字自動轉半形），保留開頭的 0；用於匯款帳號後五碼
+  function onDigitsInput(el, e) {
+    if (e && e.isComposing) return;
+    const v = el.value.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFF10 + 48))
+      .replace(/[^0-9]/g, '');
+    if (el.value !== v) el.value = v;
+  }
+
+  // 記住上次送出的 Email（只存在家長自己的瀏覽器；無痕模式或被封鎖時靜默略過）
+  const EMAIL_KEY = 'daanmeal.email';
+  function loadSavedEmail() {
+    try { return localStorage.getItem(EMAIL_KEY) || ''; } catch (e) { return ''; }
+  }
+  function saveEmail(v) {
+    v = String(v || '').trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) return;
+    try { localStorage.setItem(EMAIL_KEY, v); } catch (e) {}
+  }
+
+  // 班級需為 classMin～classMax 的整數
+  function classOk(v) { return /^\d+$/.test(v) && Number(v) >= classMin && Number(v) <= classMax; }
+  function checkClass(el) {
+    el.setCustomValidity(el.value === '' || classOk(el.value) ? '' : `班級請填 ${classMin}～${classMax}`);
+  }
+
+  window.onload = function() {
+    google.script.run
+      .withSuccessHandler(initPage)
+      .withFailureHandler(err => {
+        document.getElementById('loading').innerText = '載入失敗：' + err.message;
+      })
+      .getInitData();
+  };
+
+  function initPage(res) {
+    document.getElementById('loading').style.display = 'none';
+    if (!res.authorized) {
+      document.getElementById('unauthorized').style.display = 'block';
+      document.getElementById('unauth-email').innerText = res.email || '未登入';
+      return;
+    }
+
+    document.getElementById('order-form').style.display = 'block';
+    formTitle = res.config['標題'] || '合班晚餐訂購表';
+    document.getElementById('form-title').innerText = formTitle;
+    // 首頁說明：「設定」的「其他說明」，保留儲存格內的換行；空白時不顯示說明框
+    const info = String(res.config['其他說明'] || '').replace(/\r\n?/g, '\n').trim();
+    const infoEl = document.getElementById('form-info');
+    infoEl.textContent = info;
+    infoEl.style.display = info ? 'block' : 'none';
+    document.getElementById('form-bank').innerText = '匯款帳戶：' + (res.config['匯款資訊'] || '');
+
+    // 已過「設定」頁的截止時間 → 停用送出
+    if (res.closed) {
+      const btnClosed = document.getElementById('submit-btn');
+      btnClosed.disabled = true;
+      btnClosed.innerText = '本期已截止';
+    }
+
+    // 渲染週曆一覽表
+    let calHtml = '<table class="cal-table">';
+    res.calendarWeeks.forEach(w => {
+      calHtml += '<tr>' + w.days.map(d => `<th>${d.weekDay}</th>`).join('') + '</tr>'; // 每週都顯示星期列
+      calHtml += '<tr>' + w.days.map(d => `<td class="cal-date">${d.date}</td>`).join('') + '</tr>';
+      // 有餐點的日子逐一列出；兩種以上時加 ①② 編號讓品項與餐費對得上
+      const has = d => d.meals && d.meals.length > 0;
+      const mark = (d, k) => d.meals.length > 1 ? '①②③④⑤'.charAt(k) : '';
+      calHtml += '<tr>' + w.days.map(d => has(d)
+        ? `<td class="cal-vendor">${d.vendor}</td>`
+        : `<td rowspan="3" class="cal-holiday">${d.vendor || '無供餐'}</td>`).join('') + '</tr>';
+      calHtml += '<tr>' + w.days.map(d => has(d)
+        ? `<td class="cal-item">${d.meals.map((m, k) => `<div class="cal-meal">${mark(d, k)}${m.item}</div>`).join('')}</td>`
+        : '').join('') + '</tr>';
+      calHtml += '<tr>' + w.days.map(d => has(d)
+        ? `<td class="cal-price">${d.meals.map((m, k) => `<div class="cal-meal">${mark(d, k)}$${m.price}</div>`).join('')}</td>`
+        : '').join('') + '</tr>';
+    });
+    calHtml += '</table>';
+    document.getElementById('calendar-preview').innerHTML = calHtml;
+
+    // 帶入學生預設資料
+    document.getElementById('email').value = res.user.email;
+    // 抓不到登入帳號時（例如未登入或非同網域帳號），開放家長自行輸入 Email，確認信才寄得出去
+    if (!res.user.email) {
+      const emailEl = document.getElementById('email');
+      emailEl.readOnly = false;
+      emailEl.required = true;
+      emailEl.type = 'email';
+      emailEl.placeholder = '請輸入接收確認信的 Email';
+      emailEl.style.background = '#fff';
+      emailEl.style.color = '#202124';
+      emailEl.name = 'email';
+      emailEl.autocomplete = 'email';            // 讓瀏覽器提示已儲存的 Email
+      const saved = loadSavedEmail();            // 這台裝置上次送出用的 Email
+      if (saved) emailEl.value = saved;
+    }
+    // 班級、座號、姓名一律由家長自填（不帶入、不顯示提示文字）；班級範圍由後端設定
+    classMin = res.classMin || 901;
+    classMax = res.classMax || 915;
+
+    // 動態產生每日菜單：一天一組，第 1 項「不訂餐」，第 2 項起為餐點（可複選，各自填份數，預設 1）
+    maxQty = res.maxQty || 10;
+    menuData = res.menu;
+    dayGroups = [];
+    const byDate = {};
+    menuData.forEach((m, idx) => {
+      if (!(m.date in byDate)) { byDate[m.date] = dayGroups.length; dayGroups.push({ date: m.date, vendor: m.vendor, items: [] }); }
+      m.g = byDate[m.date];
+      m.j = dayGroups[m.g].items.length;
+      dayGroups[m.g].items.push(idx);
+    });
+    const menuDiv = document.getElementById('menu-list');
+    dayGroups.forEach((d, g) => {
+      const box = document.createElement('div');
+      box.className = 'menu-item-box';
+      box.id = `day-${g}`;
+      // 只有一項餐點：單選（不訂餐／該餐點）；兩項以上：餐點複選，但與「不訂餐」互斥
+      const multi = d.items.length > 1;
+      const itemType = multi ? 'checkbox' : 'radio';
+      const opts = d.items.map((idx, j) => {
+        const m = menuData[idx];
+        const vendorTag = m.vendor !== d.vendor ? m.vendor + ' ' : '';
+        return `
+          <label class="radio-option" id="opt-${g}-${j}">
+            <input type="${itemType}" name="day-${g}${multi ? '-item' : ''}" id="chk-${g}-${j}" onchange="toggleItem(${g}, ${j})">
+            <span class="opt-name">${vendorTag}${m.item} ($${m.price})</span>
+            <span class="qty-wrap">
+              <input type="text" class="qty-input" id="qty-${g}-${j}" value="1" inputmode="numeric"
+                maxlength="${String(maxQty).length}" autocomplete="off" title="請填寫正整數"
+                onfocus="pickItem(${g}, ${j})" onkeydown="qtyKeyDown(event)"
+                oninput="onQtyInput(this, event)" oncompositionend="onQtyInput(this)" onblur="onQtyBlur(this)">
+              <span>份</span>
+            </span>
+          </label>`;
+      }).join('');
+      const noneOpt = `
+          <label class="radio-option none-opt" id="opt-none-${g}">
+            <input type="radio" name="day-${g}" id="none-${g}" onchange="selectNone(${g})">
+            <span class="opt-name">不訂餐</span>
+          </label>`;
+      box.innerHTML = `
+        <div class="menu-header">
+          <span class="menu-title">${d.date} - ${d.vendor}</span>
+          <span class="req">*</span>
+          ${multi ? '<span class="menu-sub">餐點可複選</span>' : ''}
+        </div>
+        <div class="radio-group" id="group-${g}">${multi
+          // 多種餐點：第一行「不訂餐」，餐點另起新行，一行最多 3 項
+          ? `<div class="opt-row" style="grid-template-columns: 1fr;">${noneOpt}</div>
+             <div class="opt-row" style="grid-template-columns: repeat(${Math.min(d.items.length, 3)}, minmax(0, 1fr));">${opts}</div>`
+          // 只有一種餐點：「不訂餐」與餐點同一行
+          : `<div class="opt-row" style="grid-template-columns: repeat(2, minmax(0, 1fr));">${noneOpt}${opts}</div>`}
+        </div>
+      `;
+      menuDiv.appendChild(box);
+    });
+    // 預設每天都先選好「不訂餐」
+    dayGroups.forEach((d, g) => { $(`none-${g}`).checked = true; refreshDay(g); });
+    calcTotal();
+  }
+
+  const $ = id => document.getElementById(id);
+
+  // 勾選／取消某項餐點：勾選時自動取消「不訂餐」，份數空白補 1
+  function toggleItem(g, j) {
+    if ($(`chk-${g}-${j}`).checked) {
+      const q = $(`qty-${g}-${j}`);
+      if (!q.value) q.value = 1;
+      $(`none-${g}`).checked = false;
+    }
+    refreshDay(g);
+  }
+
+  // 勾「不訂餐」：取消當天所有餐點
+  function selectNone(g) {
+    if ($(`none-${g}`).checked) {
+      dayGroups[g].items.forEach((idx, j) => { $(`chk-${g}-${j}`).checked = false; });
+    }
+    refreshDay(g);
+  }
+
+  // 點份數輸入框時，自動勾選該餐點
+  function pickItem(g, j) {
+    const c = $(`chk-${g}-${j}`);
+    if (!c.checked) { c.checked = true; toggleItem(g, j); }
+  }
+
+  // 份數只允許正整數：擋掉非數字按鍵（- . e + 空白等），控制鍵與快捷鍵照常
+  function qtyKeyDown(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+    if (e.key && e.key.length === 1 && !/[0-9]/.test(e.key)) e.preventDefault();
+  }
+
+  // 任何方式輸入（打字、貼上、注音／全形輸入）後都清理：只留半形數字、去掉開頭的 0、超過上限改成上限
+  function onQtyInput(el, e) {
+    if (e && e.isComposing) return;           // 輸入法組字中先不動，組字結束（compositionend）再清理
+    let v = el.value.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFF10 + 48))
+      .replace(/[^0-9]/g, '').replace(/^0+/, '');
+    if (v && Number(v) > maxQty) v = String(maxQty);
+    if (el.value !== v) el.value = v;
+    calcTotal();
+  }
+
+  // 離開份數框時若為空白：該餐點有勾選就補回 1
+  function onQtyBlur(el) {
+    onQtyInput(el);
+    const chk = $(el.id.replace('qty-', 'chk-'));
+    if (!el.value && chk && chk.checked) { el.value = '1'; calcTotal(); }
+  }
+
+  // 更新當天選項的樣式
+  function refreshDay(g) {
+    $(`opt-none-${g}`).classList.toggle('selected-none', $(`none-${g}`).checked);
+    dayGroups[g].items.forEach((idx, j) => {
+      $(`opt-${g}-${j}`).classList.toggle('selected', $(`chk-${g}-${j}`).checked);
+    });
+    $(`day-${g}`).classList.remove('invalid');
+    calcTotal();
+  }
+
+  // 某品項的份數：有勾選才取輸入框的數字，其餘為 0
+  function getQty(idx) {
+    const m = menuData[idx];
+    if (!$(`chk-${m.g}-${m.j}`).checked) return 0;
+    return parseInt($(`qty-${m.g}-${m.j}`).value, 10) || 0;
+  }
+
+  function calcTotal() {
+    let subtotal = 0;
+    menuData.forEach((m, idx) => {
+      const qty = getQty(idx);
+      subtotal += m.price * qty;
+    });
+    const refund = 0; // 已取消「上期退款扣除」欄位
+    const finalTotal = Math.max(0, subtotal - refund);
+    document.getElementById('display-total').innerText = finalTotal;
+    return { subtotal, refund, finalTotal };
+  }
+
+  function handleFormSubmit(e) {
+    e.preventDefault();
+    const classEl = document.getElementById('className');
+    if (!classOk(classEl.value)) {
+      alert(`班級請填 ${classMin}～${classMax}`);
+      classEl.focus();
+      return;
+    }
+    const last5El = document.getElementById('lastFive');
+    if (!/^[0-9]{5}$/.test(last5El.value)) {
+      alert('匯款帳號後五碼請輸入 5 位數字（可以 0 開頭）');
+      last5El.focus();
+      return;
+    }
+    // 每天都要勾「不訂餐」或至少一項餐點
+    for (let g = 0; g < dayGroups.length; g++) {
+      const anyItem = dayGroups[g].items.some((idx, j) => $(`chk-${g}-${j}`).checked);
+      if (!$(`none-${g}`).checked && !anyItem) {
+        $(`day-${g}`).classList.add('invalid');
+        $(`day-${g}`).scrollIntoView({ behavior: 'smooth', block: 'center' });
+        alert(`${dayGroups[g].date}：請勾選「不訂餐」或至少一項餐點`);
+        return;
+      }
+    }
+    // 勾選的餐點，份數需為 1～maxQty 的正整數
+    for (let i = 0; i < menuData.length; i++) {
+      const m = menuData[i];
+      if (!$(`chk-${m.g}-${m.j}`).checked) continue;
+      const raw = $(`qty-${m.g}-${m.j}`).value;
+      const q = Number(raw);
+      if (!/^[1-9]\d*$/.test(raw) || q > maxQty) {
+        alert(`${m.date} ${m.item}：份數請填 1～${maxQty} 的正整數`);
+        $(`qty-${m.g}-${m.j}`).focus();
+        return;
+      }
+    }
+    const btn = document.getElementById('submit-btn');
+    btn.disabled = true;
+    btn.innerText = '傳送中...';
+
+    // 只送每個品項的 key 與數量，金額由後端依餐點一覽表重算
+    const items = menuData.map((m, idx) => {
+      return { key: m.key, qty: getQty(idx) };
+    });
+
+    const payload = {
+      email: document.getElementById('email').value,
+      className: document.getElementById('className').value,
+      seatNo: document.getElementById('seatNo').value,
+      studentName: document.getElementById('studentName').value,
+      items: items,
+      lastFive: document.getElementById('lastFive').value,
+      note: document.getElementById('note').value
+    };
+
+    google.script.run
+      .withSuccessHandler(res => {
+        saveEmail(payload.email);                // 記住 Email，下次自動帶入
+        document.getElementById('order-form').style.display = 'none';
+        document.getElementById('success-msg').style.display = 'block';
+        document.getElementById('close-hint').style.display = 'none';
+        const warn = document.getElementById('mail-warn');
+        if (res && !res.mailed) {
+          warn.innerText = '⚠️ 確認信寄送失敗，但訂單已記錄（編號 ' + res.orderId + '，金額 $' + res.total + '），請截圖本頁保存。';
+          warn.style.display = 'block';
+        } else {
+          warn.style.display = 'none';
+        }
+        window.scrollTo(0, 0);
+      })
+      .withFailureHandler(err => {
+        btn.disabled = false;
+        btn.innerText = '確認送出';
+        alert('送出失敗：' + err.message);
+      })
+      .submitOrder(payload);
+  }
+
+  // 關閉視窗：瀏覽器只允許關閉由程式開啟的視窗，關不掉時顯示提示
+  function closeWindow() {
+    try { window.top.close(); } catch (e) {}
+    try { window.close(); } catch (e) {}
+    setTimeout(() => { document.getElementById('close-hint').style.display = 'block'; }, 300);
+  }
+
+  // 回到表單：保留剛才填寫的內容，可修改後再送出（以最後一次送出為準）
+  function backToForm() {
+    document.getElementById('success-msg').style.display = 'none';
+    document.getElementById('order-form').style.display = 'block';
+    const btn = document.getElementById('submit-btn');
+    btn.disabled = false;
+    btn.innerText = '確認送出';
+    window.scrollTo(0, 0);
+  }
+</script>
+</body>
+</html>

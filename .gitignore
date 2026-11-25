@@ -1,0 +1,18 @@
+# 舊版備份（舊版本改由 git 保存）
+backup_*.html
+
+# 試算表匯出檔（可能含學生姓名、座號、家長 Email、匯款後五碼等個資）
+*.xlsx
+*.xls
+*.csv
+
+# clasp 登入憑證（若放在專案內）
+.clasprc.json
+
+# 系統 / 編輯器暫存檔
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.vscode/
+.idea/

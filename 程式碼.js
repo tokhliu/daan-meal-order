@@ -1,0 +1,1035 @@
+/******************************************************
+ * 合班晚餐訂購系統（後端）
+ * 分頁：設定 / 餐點一覽表 / 白名單 / 留校同學名單
+ *       訂餐紀錄（一位同學一列）/ 訂餐明細（流水帳，統計用）
+ *       N月統計（重建產生）
+ ******************************************************/
+
+const SHEET = {
+  CONFIG: '設定',
+  MENU: '餐點一覽表',
+  WHITELIST: '白名單',
+  ROSTER: '留校同學名單',
+  ORDERS: '訂餐紀錄',
+  DETAILS: '訂餐明細',
+};
+
+// 訂餐紀錄（一位同學一列）：班級 | 座號 | 姓名 | 各日期欄… | 後五碼 | 匯款金額 | 備註 | 系統欄
+const REC_HEAD_LEFT = ['班級', '座號(僅填寫數字)', '姓名'];
+const REC_HEAD_RIGHT = ['匯款帳號後五碼', '匯款金額',
+  '備註欄 加訂便當請註明日期/數量；有上期退款請註明退款原因及計算明細', '送出時間', 'Email', '訂單編號'];
+
+// 新欄位一律加在最後，既有欄位位置（統計公式用到 C/D/H/J/L/M）不可變動
+const DETAIL_HEADERS = ['時間戳記', '訂單編號', '狀態', '期別', '班級', '座號', '姓名',
+  '日期', '店家', '餐點', '單價', '數量', '金額', '匯款帳號後五碼', '訂單總金額', '備註', 'Email'];
+const D = { TIME: 1, ID: 2, STATUS: 3, PERIOD: 4, CLASS: 5, SEAT: 6, NAME: 7,
+  DATE: 8, VENDOR: 9, ITEM: 10, PRICE: 11, QTY: 12, AMOUNT: 13,
+  LAST5: 14, TOTAL: 15, NOTE: 16, EMAIL: 17 };
+const NO_ORDER = '不訂餐';   // 訂餐明細中「不訂餐」那天的餐點欄文字（數量、金額為 0）
+
+const VALID = '有效';
+const REPLACED = '已被取代';
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+const MAX_QTY = 10;          // 每天最多可訂份數
+const CLASS_MIN = 901;       // 班級範圍（家長自填，限 901～915）
+const CLASS_MAX = 915;
+
+// ⚠️ 暫停 Email 白名單檢查（改回 true 即可恢復）
+const CHECK_WHITELIST = false;
+
+/* ================= 網頁 ================= */
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('合班晚餐訂購系統')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('匯出')
+    // .addItem('重建月統計表', 'buildSummary')   // 暫時隱藏；要恢復時取消此行註解
+    .addItem('學生晚自習訂餐表', 'buildStudentOrders')
+    .addItem('便當訂購統計表', 'buildBentoStat')
+    .addToUi();
+}
+
+/* ================= 共用工具 ================= */
+
+function getSheetOrThrow_(ss, name) {
+  const sh = ss.getSheetByName(name);
+  if (!sh) throw new Error(`找不到工作表「${name}」，請確認分頁名稱`);
+  return sh;
+}
+
+function ensureSheet_(ss, name, headers) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+// 取得訂餐明細；舊表只有 13 欄標題時，補上新增欄位的標題
+function ensureDetailSheet_(ss) {
+  const sh = ensureSheet_(ss, SHEET.DETAILS, DETAIL_HEADERS);
+  if (sh.getMaxColumns() < DETAIL_HEADERS.length) {
+    sh.insertColumnsAfter(sh.getMaxColumns(), DETAIL_HEADERS.length - sh.getMaxColumns());
+  }
+  const cur = sh.getRange(1, 1, 1, DETAIL_HEADERS.length).getDisplayValues()[0];
+  const missing = cur.some(v => v === '');
+  if (missing) {
+    sh.getRange(1, 1, 1, DETAIL_HEADERS.length)
+      .setValues([DETAIL_HEADERS.map((h, i) => cur[i] || h)]).setFontWeight('bold');
+  }
+  return sh;
+}
+
+function tz_(ss) { return ss.getSpreadsheetTimeZone() || 'Asia/Taipei'; }
+
+// yyyy-MM-dd 字串的日期運算一律用 UTC，避免時區造成日期位移
+function ymdParts_(ymd) { return ymd.split('-').map(Number); }
+function dow_(ymd) { const p = ymdParts_(ymd); return new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay(); }
+function addDays_(ymd, n) {
+  const p = ymdParts_(ymd);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
+  return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + d.getUTCDate()).slice(-2);
+}
+function toMD_(ymd) { const p = ymdParts_(ymd); return p[1] + '/' + p[2]; }
+function ymdOf_(date, tz) { return Utilities.formatDate(date, tz, 'yyyy-MM-dd'); }
+function dateOf_(ymd, tz) { return Utilities.parseDate(ymd, tz, 'yyyy-MM-dd'); }
+
+// 防止公式注入：= + - @ 開頭的文字前面加單引號
+function safeText_(v) {
+  v = String(v == null ? '' : v).trim();
+  return /^[=+\-@]/.test(v) ? "'" + v : v;
+}
+function normClass_(v) { return String(v == null ? '' : v).replace(/班/g, '').trim(); }
+function normSeat_(v) {
+  const n = parseInt(String(v == null ? '' : v).replace(/[^0-9]/g, ''), 10);
+  return isNaN(n) ? '' : String(n);
+}
+function studentKey_(cls, seat) { return normClass_(cls) + '|' + normSeat_(seat); }
+function colLetter_(c) {
+  let s = '';
+  while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = (c - m - 1) / 26; }
+  return s;
+}
+function a1_(sheetName, r, c) { return `'${sheetName}'!${colLetter_(c)}${r}`; }
+
+function readConfig_(ss) {
+  const rng = getSheetOrThrow_(ss, SHEET.CONFIG).getDataRange();
+  const values = rng.getValues(), display = rng.getDisplayValues();
+  const raw = {}, text = {};
+  values.forEach((row, i) => {
+    const k = String(row[0] || '').trim();
+    if (!k) return;
+    raw[k] = row[1];
+    text[k] = display[i][1];      // 回傳前端一律用文字（google.script.run 不能傳 Date）
+  });
+  return { raw: raw, text: text };
+}
+
+function parseDeadline_(v, tz) {
+  if (v instanceof Date) return v;
+  const m = String(v || '').match(/(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\s+(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  return Utilities.parseDate(`${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`, tz, 'yyyy-M-d H:mm');
+}
+
+// 讀餐點一覽表：A 日期、B 廠商、C 餐點名稱、D 價格（第 1 列為標題）
+function readMenu_(ss) {
+  const tz = tz_(ss);
+  const rng = getSheetOrThrow_(ss, SHEET.MENU).getDataRange();
+  const values = rng.getValues(), display = rng.getDisplayValues();
+  const thisYear = Number(Utilities.formatDate(new Date(), tz, 'yyyy'));
+  const thisMonth = Number(Utilities.formatDate(new Date(), tz, 'M'));
+  const rows = [];
+  for (let r = 1; r < values.length; r++) {
+    let ymd = '';
+    if (values[r][0] instanceof Date) {
+      ymd = ymdOf_(values[r][0], tz);
+    } else {
+      const m = String(display[r][0] || '').trim().match(/^(?:(\d{4})[\/-])?(\d{1,2})\s*[\/月-]\s*(\d{1,2})/);
+      if (!m) continue;
+      let y = m[1] ? Number(m[1]) : thisYear;
+      const mon = Number(m[2]), day = Number(m[3]);
+      if (!m[1]) {                       // 沒寫年份：處理跨年菜單
+        const diff = mon - thisMonth;
+        if (diff < -6) y += 1;
+        if (diff > 6) y -= 1;
+      }
+      ymd = y + '-' + ('0' + mon).slice(-2) + '-' + ('0' + day).slice(-2);
+    }
+    // C/D 欄為第一種餐，E/F、G/H… 每兩欄為下一種餐（品項, 價格），同一天可有多種餐點
+    // 第一種餐價格為 0 代表放假／無供餐；第二種起需有品項且價格 > 0 才算
+    const vendor = String(values[r][1] || '').trim();
+    const toPrice = v => Number(String(v || '').replace(/[^0-9.]/g, '')) || 0;
+    for (let ci = 2; ci === 2 || ci < values[r].length; ci += 2) {
+      const item = String(values[r][ci] || '').trim();
+      const price = toPrice(values[r][ci + 1]);
+      if (ci > 2 && (!item || price <= 0)) continue;
+      rows.push({ ymd: ymd, vendor: vendor, item: item, price: price });
+    }
+  }
+  rows.sort((a, b) => a.ymd < b.ymd ? -1 : a.ymd > b.ymd ? 1 : 0);
+  return rows;
+}
+
+// 標題中的日期區間（如 11/30-12/10）改成餐點一覽表「有餐費」的第一天～最後一天
+// 標題裡沒有日期區間時維持原樣
+function titleWithMenuRange_(title, rows) {
+  title = String(title || '').trim();
+  const days = rows.filter(m => m.price > 0).map(m => m.ymd).sort();
+  if (!days.length) return title;
+  const range = toMD_(days[0]) + '-' + toMD_(days[days.length - 1]);
+  const re = /\d{1,2}\s*\/\s*\d{1,2}\s*[-~～－–—至到]\s*\d{1,2}\s*\/\s*\d{1,2}/;
+  return re.test(title) ? title.replace(re, range) : title;
+}
+
+function readRoster_(ss, cfg) {
+  const name = String(cfg.text['留校名單工作表'] || SHEET.ROSTER).trim();
+  const sh = ss.getSheetByName(name);
+  if (!sh || sh.getLastRow() < 2) return null;
+  const v = sh.getDataRange().getDisplayValues();
+  const head = v[0].map(h => String(h));
+  const find = (kw, dft) => { const i = head.findIndex(h => h.indexOf(kw) >= 0); return i >= 0 ? i : dft; };
+  const ci = find('班級', 0), si = find('座號', 1), ni = find('姓名', 2);
+  const list = [];
+  for (let r = 1; r < v.length; r++) {
+    const cls = normClass_(v[r][ci]), seat = normSeat_(v[r][si]);
+    if (!cls || !seat) continue;
+    list.push({ cls: cls, seat: seat, name: String(v[r][ni] || '').trim() });
+  }
+  return { sheetName: name, list: list };
+}
+
+// 日期欄標題，例：11/30(一)-雞霸王
+function menuColTitle_(m) { return `${m.date}-${m.vendor}`; }
+// 依日期分組（訂餐紀錄一天一欄）：[{ date, vendor, idx: [menu 索引] }]
+function recordDays_(menu) {
+  const days = [], at = {};
+  menu.forEach((m, i) => {
+    if (!(m.date in at)) { at[m.date] = days.length; days.push({ date: m.date, vendors: [], idx: [] }); }
+    const d = days[at[m.date]];
+    if (m.vendor && d.vendors.indexOf(m.vendor) < 0) d.vendors.push(m.vendor);
+    d.idx.push(i);
+  });
+  return days.map(d => ({ date: d.date, vendor: d.vendors.join(' / '), idx: d.idx }));
+}
+// 欄名：日期-店家（同一天兩種餐也只有一欄）
+function recordHeader_(menu) {
+  return REC_HEAD_LEFT.concat(recordDays_(menu).map(d => d.date + '-' + d.vendor), REC_HEAD_RIGHT);
+}
+
+// 餐點一覽表 → 可訂購清單（只含有餐費的品項）：[{ key: 'ymd|item', date: '11/30(一)', vendor, item, price }]
+function orderMenu_(rows) {
+  return rows.filter(m => m.price > 0).map(m => ({
+    key: m.ymd + '|' + m.item,
+    date: `${toMD_(m.ymd)}(${WEEKDAYS[dow_(m.ymd)]})`,
+    vendor: m.vendor, item: m.item, price: m.price
+  }));
+}
+
+// 菜單起訖日標記：有餐費的第一天～最後一天，例如 1130-1211；沒有餐點時回傳空字串
+function menuRangeTag_(rows) {
+  const list = rows.filter(m => m.price > 0).map(m => m.ymd).sort();
+  if (!list.length) return '';
+  const mmdd = ymd => ymd.slice(5).replace('-', '');
+  return mmdd(list[0]) + '-' + mmdd(list[list.length - 1]);
+}
+
+/* ================= 頁面初始資料 ================= */
+
+function getInitData() {
+  const userEmail = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = tz_(ss);
+
+  // 1. 白名單：Email | 班級 | 座號 | 姓名
+  const wData = getSheetOrThrow_(ss, SHEET.WHITELIST).getDataRange().getValues();
+  let userProfile = null;
+  for (let i = 1; i < wData.length; i++) {
+    if (userEmail !== '' && String(wData[i][0]).trim().toLowerCase() === userEmail) {
+      userProfile = {
+        email: userEmail,
+        className: normClass_(wData[i][1]),
+        seatNo: normSeat_(wData[i][2]),
+        studentName: String(wData[i][3] || '')
+      };
+      break;
+    }
+  }
+  if (!userProfile) {
+    if (CHECK_WHITELIST) return { authorized: false, email: userEmail };
+    userProfile = { email: userEmail, className: '', seatNo: '', studentName: '' };
+  }
+
+  // 2. 設定
+  const cfg = readConfig_(ss);
+  const deadline = parseDeadline_(cfg.raw['截止時間'], tz);
+  const closed = !!(deadline && new Date() > deadline);
+
+
+  // 3. 餐點一覽表 → 週曆 + 可訂購清單
+  const rows = readMenu_(ss);
+  cfg.text['標題'] = titleWithMenuRange_(cfg.text['標題'], rows);   // 標題日期改用菜單起訖日（也是期別）
+  const byYmd = {}, mondays = {}, menu = orderMenu_(rows);
+  rows.forEach(m => {
+    const wd = dow_(m.ymd);
+    (byYmd[m.ymd] = byYmd[m.ymd] || []).push(m);
+    if (wd >= 1 && wd <= 5) mondays[addDays_(m.ymd, 1 - wd)] = true;
+  });
+
+  const calendarWeeks = Object.keys(mondays).sort().map(mon => ({
+    days: [0, 1, 2, 3, 4].map(i => {
+      const ymd = addDays_(mon, i);
+      const list = byYmd[ymd] || [];
+      const paid = list.filter(x => x.price > 0);
+      // 同一天可能有多種餐點：meals 逐一列出（品項＋餐費），店家去重
+      const meals = paid.map(x => ({ item: x.item, price: x.price }));
+      const vendors = [];
+      paid.forEach(x => { if (x.vendor && vendors.indexOf(x.vendor) < 0) vendors.push(x.vendor); });
+      const vendor = paid.length ? vendors.join(' / ') : (list.length ? (list[0].vendor || list[0].item) : '');
+      return { weekDay: '星期' + WEEKDAYS[dow_(ymd)], date: toMD_(ymd), vendor: vendor, meals: meals,
+        item: meals.map(m => m.item).join(' / '), price: paid.length ? paid[0].price : 0 };
+    })
+  }));
+
+  return {
+    authorized: true,
+    user: userProfile,
+    config: cfg.text,
+    classMin: CLASS_MIN,
+    classMax: CLASS_MAX,
+    closed: closed,
+    maxQty: MAX_QTY,
+    calendarWeeks: calendarWeeks,
+    menu: menu
+  };
+}
+
+/* ================= 送出訂單 ================= */
+
+function submitOrder(form) {
+  form = form || {};
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = tz_(ss);
+  const init = getInitData();                       // 後端重新取得白名單、設定、菜單
+  if (!init.authorized) throw new Error('此帳號未登記在白名單中');
+  if (init.closed) throw new Error('本期訂餐已截止');
+
+  // ---- 欄位驗證（不信任前端） ----
+  const email = (init.user.email || String(form.email || '')).trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('Email 格式不正確');
+  const cls = String(form.className == null ? '' : form.className).trim();
+  if (!/^\d{3}$/.test(cls) || Number(cls) < CLASS_MIN || Number(cls) > CLASS_MAX) {
+    throw new Error(`班級需為 ${CLASS_MIN}～${CLASS_MAX}`);
+  }
+  const seatRaw = String(form.seatNo == null ? '' : form.seatNo).trim();
+  if (!/^[1-9]\d{0,2}$/.test(seatRaw)) throw new Error('座號需為正整數');
+  const seat = normSeat_(seatRaw);
+  const name = String(form.studentName || '').trim();
+  if (name.length > 20) throw new Error('學生姓名最多 20 字');   // 姓名可不填
+  const last5 = String(form.lastFive || '').trim();
+  if (!/^\d{5}$/.test(last5)) throw new Error('匯款帳號後五碼需為 5 位數字');
+  const note = String(form.note || '').trim().slice(0, 200);
+
+  // ---- 依後端菜單重算數量與金額 ----
+  const qtyByKey = {};
+  (form.items || []).forEach(it => { qtyByKey[String(it.key)] = Number(it.qty); });
+  if (Object.keys(qtyByKey).length !== init.menu.length) throw new Error('菜單已更新，請重新整理頁面後再填寫');
+
+  const lines = [], picked = [];
+  let boxes = 0, total = 0;
+  const qOf = {};
+  init.menu.forEach(m => {
+    if (!(m.key in qtyByKey)) throw new Error('菜單已更新，請重新整理頁面後再填寫');
+    const q = qtyByKey[m.key];
+    if (!Number.isInteger(q) || q < 0 || q > MAX_QTY) throw new Error(`訂購份數需為 0～${MAX_QTY} 的整數`);
+    qOf[m.key] = q;
+    if (q > 0) { boxes += q; total += m.price * q; picked.push({ m: m, q: q }); }
+  });
+  // 確認信一天一行
+  recordDays_(init.menu).forEach(d => {
+    const parts = d.idx.map(i => init.menu[i]).filter(m => qOf[m.key] > 0);
+    lines.push(init.menu[d.idx[0]].date + ' ' + (parts.length
+      ? parts.map(m => m.item + ': ' + qOf[m.key] + '份 ($' + (m.price * qOf[m.key]) + ')').join('、')
+      : '不訂餐'));
+  });
+
+  const period = String(init.config['標題'] || '未命名期別').trim();
+  const now = new Date();
+  const orderId = Utilities.formatDate(now, tz, 'yyMMddHHmmss') + '-' + Math.floor(Math.random() * 900 + 100);
+  const formattedTime = Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss');
+
+  // ---- 寫入（加鎖避免同時送出互相覆蓋） ----
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw new Error('系統忙碌中，請稍後再送出一次');
+  try {
+    // 表單送出只寫「訂餐明細」；一人一列的訂餐表改由選單「學生晚自習訂餐表」（buildStudentOrders_）從明細產生
+    const key = studentKey_(cls, seat);
+
+    // 訂餐明細：重複訂餐時保留舊資料，只把同一位同學（班級＋座號）在本期菜單日期內的
+    // 「有效」舊明細改成「已被取代」，再寫入本次資料（以最後一次送出為準）
+    const dSh = ensureDetailSheet_(ss);
+    const menuDays = {};
+    init.menu.forEach(m => { menuDays[m.key.split('|')[0]] = true; });
+    if (dSh.getLastRow() > 1) {
+      const n = dSh.getLastRow() - 1;
+      const v = dSh.getRange(2, 1, n, D.DATE).getValues();
+      let changed = false;
+      const status = v.map(r => {
+        const inMenu = r[D.DATE - 1] instanceof Date && menuDays[ymdOf_(r[D.DATE - 1], tz)];
+        if (r[D.STATUS - 1] === VALID && inMenu && studentKey_(r[D.CLASS - 1], r[D.SEAT - 1]) === key) {
+          changed = true; return [REPLACED];
+        }
+        return [r[D.STATUS - 1]];
+      });
+      if (changed) dSh.getRange(2, D.STATUS, n, 1).setValues(status);
+    }
+    // 每天至少一列：有訂的餐點各一列；不訂餐的日子寫一列「不訂餐」（數量、金額為 0）
+    // 後五碼／訂單總金額／備註／Email 每列都帶，供之後產生訂餐紀錄使用
+    const newRows = [];
+    const tail = ["'" + last5, total, safeText_(note), safeText_(email)];
+    recordDays_(init.menu).forEach(d => {
+      const ms = d.idx.map(i => init.menu[i]);
+      const day = dateOf_(ms[0].key.split('|')[0], tz);
+      const head = [now, orderId, VALID, safeText_(period), cls, Number(seat), safeText_(name), day];
+      const parts = ms.filter(m => qOf[m.key] > 0);
+      if (parts.length) {
+        parts.forEach(m => newRows.push(head.concat(
+          [safeText_(m.vendor), safeText_(m.item), m.price, qOf[m.key], m.price * qOf[m.key]], tail)));
+      } else {
+        newRows.push(head.concat([safeText_(d.vendor), NO_ORDER, 0, 0, 0], tail));
+      }
+    });
+    if (newRows.length) {
+      const dRow = dSh.getLastRow() + 1;
+      dSh.getRange(dRow, 1, newRows.length, DETAIL_HEADERS.length).setValues(newRows);
+      dSh.getRange(dRow, D.TIME, newRows.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+      dSh.getRange(dRow, D.DATE, newRows.length, 1).setNumberFormat('yyyy-mm-dd');
+    }
+    // try { fillCombinedClass_(ss, tz); } catch (e) { console.error('更新便當訂購統計表失敗：' + e); }  // 已改用 buildBentoStat_ 整張重建
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+
+  // ---- 寄確認信（失敗不影響已存入的訂單） ----
+  let mailed = false;
+  try {
+    if (MailApp.getRemainingDailyQuota() > 0) {
+      const subject = `【訂餐確認】${period} - ${cls}班 ${name}`;
+      const body = `家長您好，已收到您的晚餐訂購登記（送出時間：${formattedTime}，訂單編號：${orderId}），明細如下：\n\n` +
+        `學生資料：${cls}班 ${seat}號 ${name}\n\n` +
+        `訂購明細：\n${lines.join('\n')}\n\n` +
+        `本期應匯款總金額：$${total}\n` +
+        `匯款帳號後五碼：${last5}\n` +
+        `備註說明：${note || '無'}\n\n` +
+        `※ 若需修改內容，請於截止前重新提交表單，訂餐組將以最後一次送出紀錄為準。`;
+      MailApp.sendEmail(email, subject, body);
+      mailed = true;
+    }
+  } catch (err) {
+    console.error('寄信失敗：' + err);
+  }
+  return { success: true, mailed: mailed, orderId: orderId, total: total };
+}
+
+/* ================= 學生晚自習訂餐表（由訂餐明細產生） =================
+ * 分頁名稱：MMDD-MMDD晚自習訂餐（菜單有餐費的第一天～最後一天）。已存在就清空重建。
+ * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點 N份 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | 送出時間 | Email | 訂單編號
+ * 資料來源：訂餐明細中狀態「有效」且日期在目前菜單內的列。
+ */
+const STUDENT_SHEET_SUFFIX = '晚自習訂餐';
+
+function buildStudentOrders() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const res = buildStudentOrders_(ss, tz_(ss));
+  ss.toast('已產生「' + res.name + '」，共 ' + res.count + ' 位同學', '學生晚自習訂餐表', 5);
+}
+
+function buildStudentOrders_(ss, tz) {
+  const rows = readMenu_(ss);
+  const menu = orderMenu_(rows);
+  if (!menu.length) throw new Error('餐點一覽表沒有可訂購的餐點');
+  const days = recordDays_(menu);
+  const dayIndex = {};                               // ymd -> 第幾個日期欄
+  days.forEach((d, i) => { dayIndex[menu[d.idx[0]].key.split('|')[0]] = i; });
+
+  // 1) 讀訂餐明細，依同學（班級＋座號）彙整
+  const students = {};
+  const dSh = ss.getSheetByName(SHEET.DETAILS);
+  if (dSh && dSh.getLastRow() > 1) {
+    const width = Math.min(dSh.getMaxColumns(), DETAIL_HEADERS.length);
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, width).getValues().forEach(r => {
+      if (r[D.STATUS - 1] !== VALID) return;
+      const dt = r[D.DATE - 1];
+      if (!(dt instanceof Date)) return;
+      const di = dayIndex[ymdOf_(dt, tz)];
+      if (di === undefined) return;                  // 不在本期菜單日期內
+      const cls = normClass_(r[D.CLASS - 1]), seat = normSeat_(r[D.SEAT - 1]);
+      if (!cls || !seat) return;
+      const k = cls + '|' + seat;
+      const s = students[k] || (students[k] = { cls: cls, seat: seat, name: '', cells: days.map(() => []),
+        amount: 0, last5: '', note: '', email: '', orderId: '', time: null });
+      // 姓名、後五碼、備註、Email、訂單編號取最晚送出的那筆
+      const t = r[D.TIME - 1];
+      if (!s.time || (t instanceof Date && t >= s.time)) {
+        if (t instanceof Date) s.time = t;
+        s.name = String(r[D.NAME - 1] || '').trim();
+        s.last5 = String(r[D.LAST5 - 1] == null ? '' : r[D.LAST5 - 1]).trim();
+        s.note = String(r[D.NOTE - 1] == null ? '' : r[D.NOTE - 1]).trim();
+        s.email = String(r[D.EMAIL - 1] == null ? '' : r[D.EMAIL - 1]).trim();
+        s.orderId = String(r[D.ID - 1] || '').trim();
+      }
+      const item = String(r[D.ITEM - 1] || '').trim();
+      const q = Number(r[D.QTY - 1]) || 0;
+      if (item && item !== NO_ORDER && q > 0) {
+        s.cells[di].push(`${item}($${Number(r[D.PRICE - 1]) || 0}) x ${q}`);   // 餐點($售價) x 份數
+        s.amount += Number(r[D.AMOUNT - 1]) || 0;
+      }
+    });
+  }
+
+  // 2) 組成表格（依班級、座號排序）
+  const list = Object.keys(students).map(k => students[k]).sort((a, b) =>
+    a.cls < b.cls ? -1 : a.cls > b.cls ? 1 : Number(a.seat) - Number(b.seat));
+  const header = recordHeader_(menu);
+  const values = list.map(s => {
+    let last5 = s.last5;
+    if (/^\d{1,4}$/.test(last5)) last5 = ('00000' + last5).slice(-5);   // 數字被吃掉的開頭 0 補回
+    return [s.cls, Number(s.seat), safeText_(s.name)].concat(
+      s.cells.map(c => c.length ? safeText_(c.join('\n')) : NO_ORDER),   // 一列一項餐點
+      [last5 ? "'" + last5 : '', s.amount, safeText_(s.note),
+        s.time ? Utilities.formatDate(s.time, tz, 'yyyy-MM-dd HH:mm:ss') : '', safeText_(s.email), safeText_(s.orderId)]);
+  });
+
+  // 3) 分頁：已存在就清空重建，沒有就新增
+  const tag = menuRangeTag_(rows);
+  const name = tag + STUDENT_SHEET_SUFFIX;
+  let sh = ss.getSheetByName(name);
+  if (sh) {
+    sh.setFrozenRows(0);
+    sh.setFrozenColumns(0);
+    sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    sh.clear();
+  } else {
+    sh = ss.insertSheet(name);
+  }
+  if (sh.getMaxColumns() < header.length) sh.insertColumnsAfter(sh.getMaxColumns(), header.length - sh.getMaxColumns());
+  if (sh.getMaxRows() < values.length + 1) sh.insertRowsAfter(sh.getMaxRows(), values.length + 1 - sh.getMaxRows());
+
+  sh.getRange(1, 1, 1, header.length).setValues([header])
+    .setBackground('#5b3f86').setFontColor('#ffffff').setFontWeight('bold')
+    .setWrap(true).setVerticalAlignment('middle').setHorizontalAlignment('center');
+  if (values.length) {
+    sh.getRange(2, 1, values.length, header.length).setValues(values).setVerticalAlignment('middle');
+    sh.getRange(2, 4, values.length, days.length).setWrap(true);   // 日期欄多項餐點時自動換行
+  }
+  sh.setFrozenRows(1);
+  sh.setFrozenColumns(3);
+  sh.setColumnWidth(1, 70); sh.setColumnWidth(2, 90); sh.setColumnWidth(3, 90);
+  for (let i = 0; i < days.length; i++) sh.setColumnWidth(4 + i, 150);
+  sh.setColumnWidth(4 + days.length + 2, 320);       // 備註欄
+  sh.activate();
+  return { name: name, count: values.length };
+}
+
+/* ================= 月統計表（重建） ================= */
+
+function buildSummary() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = tz_(ss);
+  const dSh = ensureSheet_(ss, SHEET.DETAILS, DETAIL_HEADERS);
+  const DN = SHEET.DETAILS;
+
+  // 1. 收集每天的品項：訂餐明細（歷史）＋ 餐點一覽表（目前，含放假）
+  const dayItems = {};        // ymd -> { item -> {vendor,item,price} }
+  const dayNote = {};         // ymd -> 放假/無供餐文字
+  const periodKeys = {};      // 期別 -> { 'ymd|item': true }
+  if (dSh.getLastRow() > 1) {
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, DETAIL_HEADERS.length).getValues().forEach(r => {
+      if (!(r[D.DATE - 1] instanceof Date)) return;
+      if (String(r[D.ITEM - 1]).trim() === NO_ORDER) return;     // 不訂餐列不算品項
+      const ymd = ymdOf_(r[D.DATE - 1], tz), item = String(r[D.ITEM - 1]);
+      dayItems[ymd] = dayItems[ymd] || {};
+      if (!dayItems[ymd][item]) dayItems[ymd][item] = { vendor: String(r[D.VENDOR - 1]), item: item, price: Number(r[D.PRICE - 1]) || 0 };
+      const p = String(r[D.PERIOD - 1]);
+      (periodKeys[p] = periodKeys[p] || {})[ymd + '|' + item] = true;
+    });
+  }
+  const menuRows = readMenu_(ss);
+  const curPeriod = titleWithMenuRange_(readConfig_(ss).text['標題'], menuRows) || '未命名期別';
+  menuRows.forEach(m => {
+    if (m.price > 0) {
+      dayItems[m.ymd] = dayItems[m.ymd] || {};
+      dayItems[m.ymd][m.item] = { vendor: m.vendor, item: m.item, price: m.price };
+      (periodKeys[curPeriod] = periodKeys[curPeriod] || {})[m.ymd + '|' + m.item] = true;
+    } else {
+      dayNote[m.ymd] = m.vendor || m.item || '無供餐';
+    }
+  });
+
+  // 2. 依週分組（週一～週五），週的月份以「週三」所在月份為準
+  const weeks = {};
+  Object.keys(dayItems).concat(Object.keys(dayNote)).forEach(ymd => {
+    const wd = dow_(ymd);
+    if (wd >= 1 && wd <= 5) weeks[addDays_(ymd, 1 - wd)] = true;
+  });
+  const months = {};          // 'yyyy-MM' -> [monday...]
+  Object.keys(weeks).sort().forEach(mon => {
+    const ym = addDays_(mon, 2).slice(0, 7);
+    (months[ym] = months[ym] || []).push(mon);
+  });
+
+  // 3. 先讀出既有統計表的「實際支出」，重建後填回
+  const actuals = {};
+  ss.getSheets().forEach(sh => { if (/^\d{1,2}月統計$/.test(sh.getName())) readActuals_(sh, tz, actuals); });
+
+  const cellsOf = {};         // 'ymd|item' -> { total: A1, actual: A1 }
+  const monthLayouts = [];
+
+  Object.keys(months).sort().forEach(ym => {
+    const sheetName = Number(ym.slice(5)) + '月統計';
+    let sh = ss.getSheetByName(sheetName);
+    if (sh) {
+      sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+      sh.clear();
+    } else {
+      sh = ss.insertSheet(sheetName);
+    }
+
+    let row = 1, maxGroups = 0;
+    const values = [];        // [r, c, value, numberFormat]
+    const merges = [], bolds = [], fills = [];
+
+    months[ym].forEach(mon => {
+      // 組出本週各欄群組（同一天多個品項 → 多個群組）
+      const groups = [];
+      for (let i = 0; i < 5; i++) {
+        const ymd = addDays_(mon, i);
+        const items = Object.keys(dayItems[ymd] || {}).map(k => dayItems[ymd][k]);
+        if (items.length) items.forEach(it => groups.push({ ymd: ymd, it: it }));
+        else groups.push({ ymd: ymd, holiday: dayNote[ymd] || '無供餐' });
+      }
+      maxGroups = Math.max(maxGroups, groups.length + 1);
+
+      const boxRefs = [], totalRefs = [], actualRefs = [];
+      groups.forEach((g, gi) => {
+        const c = 1 + gi * 4;                       // 標籤欄；資料在 c+1、c+2
+        const L = colLetter_(c + 1), T = colLetter_(c + 2);
+        ['日期', '店家', '餐點', '餐費', '班級', '合班', '實際支出', '差額'].forEach((t, k) => values.push([row + k, c, t]));
+        values.push([row, c + 1, dateOf_(g.ymd, tz), 'm/d ddd']);
+        [0, 1, 2, 3].forEach(k => merges.push([row + k, c + 1, 1, 2]));
+        bolds.push([row, c, 8, 1]); bolds.push([row + 4, c + 1, 1, 2]);
+        fills.push([row, c, 4, 3, '#fff2cc']); fills.push([row + 4, c, 1, 3, '#d9ead3']);
+
+        if (g.holiday) {
+          values.push([row + 1, c + 1, safeText_(g.holiday)]);
+          fills.push([row + 1, c + 1, 1, 2, '#fce4ec']);
+        } else {
+          values.push([row + 1, c + 1, safeText_(g.it.vendor)]);
+          values.push([row + 2, c + 1, safeText_(g.it.item)]);
+          values.push([row + 3, c + 1, g.it.price]);
+          values.push([row + 4, c + 1, '總盒數']);
+          values.push([row + 4, c + 2, '總餐費']);
+          values.push([row + 5, c + 1,
+            `=SUMIFS('${DN}'!$L:$L,'${DN}'!$H:$H,${L}${row},'${DN}'!$J:$J,"="&${L}${row + 2},'${DN}'!$C:$C,"${VALID}")`]);
+          values.push([row + 5, c + 2, `=${L}${row + 5}*${L}${row + 3}`]);
+          const k = g.ymd + '|' + g.it.item;
+          if (actuals[k] !== undefined && actuals[k] !== '') values.push([row + 6, c + 2, actuals[k]]);
+          values.push([row + 7, c + 2, `=IF(${T}${row + 6}="","",${T}${row + 5}-${T}${row + 6})`]);
+          fills.push([row + 6, c + 2, 1, 1, '#e8f0fe']);   // 手動填寫格
+          boxRefs.push(`${L}${row + 5}`); totalRefs.push(`${T}${row + 5}`); actualRefs.push(`${T}${row + 6}`);
+          cellsOf[k] = { total: a1_(sheetName, row + 5, c + 2), actual: a1_(sheetName, row + 6, c + 2) };
+        }
+      });
+
+      // 週小計
+      const c = 1 + groups.length * 4, L = colLetter_(c + 1), T = colLetter_(c + 2);
+      values.push([row, c, '週小計']);
+      values.push([row, c + 1, `${toMD_(mon)}~${toMD_(addDays_(mon, 4))}`]);
+      merges.push([row, c + 1, 1, 2]);
+      values.push([row + 4, c, '班級']); values.push([row + 4, c + 1, '總盒數']); values.push([row + 4, c + 2, '總餐費']);
+      values.push([row + 5, c, '合班']);
+      values.push([row + 5, c + 1, boxRefs.length ? `=SUM(${boxRefs.join(',')})` : 0]);
+      values.push([row + 5, c + 2, totalRefs.length ? `=SUM(${totalRefs.join(',')})` : 0]);
+      values.push([row + 6, c, '實際支出']);
+      values.push([row + 6, c + 2, actualRefs.length ? `=SUM(${actualRefs.join(',')})` : 0]);
+      values.push([row + 7, c, '差額']);
+      values.push([row + 7, c + 2, `=IF(${T}${row + 6}=0,"",${T}${row + 5}-${T}${row + 6})`]);
+      bolds.push([row, c, 8, 1]); bolds.push([row + 4, c + 1, 1, 2]);
+      fills.push([row, c, 1, 3, '#cfe2f3']); fills.push([row + 4, c, 1, 3, '#d9ead3']);
+
+      row += 9;
+    });
+
+    values.forEach(v => {
+      const rg = sh.getRange(v[0], v[1]);
+      if (typeof v[2] === 'string' && v[2].charAt(0) === '=') rg.setFormula(v[2]); else rg.setValue(v[2]);
+      if (v[3]) rg.setNumberFormat(v[3]);
+    });
+    merges.forEach(m => sh.getRange(m[0], m[1], m[2], m[3]).merge());
+    bolds.forEach(b => sh.getRange(b[0], b[1], b[2], b[3]).setFontWeight('bold'));
+    fills.forEach(f => sh.getRange(f[0], f[1], f[2], f[3]).setBackground(f[4]));
+    sh.getRange(1, 1, Math.max(row - 1, 1), maxGroups * 4).setHorizontalAlignment('center');
+
+    monthLayouts.push({ sh: sh, sheetName: sheetName, col: maxGroups * 4 + 1, ym: ym });
+  });
+
+  // 4. 期別對帳：放在該期最後一天所在的月統計表右側
+  const periodByMonth = {};
+  Object.keys(periodKeys).forEach(p => {
+    const keys = Object.keys(periodKeys[p]).sort();
+    const lastYmd = keys[keys.length - 1].split('|')[0];
+    const wd = dow_(lastYmd);
+    const ym = addDays_(lastYmd, 3 - (wd === 0 ? 7 : wd)).slice(0, 7);   // 同週的週三所在月份
+    (periodByMonth[ym] = periodByMonth[ym] || []).push({ p: p, keys: keys });
+  });
+
+  monthLayouts.forEach(ml => {
+    const list = periodByMonth[ml.ym];
+    if (!list) return;
+    const c = ml.col, sh = ml.sh;
+    sh.getRange(1, c).setValue('期別對帳').setFontWeight('bold');
+    const head = ['期別', '日期範圍', '有效盒數', '應收(訂單)', '餐費(盒數×單價)', '實際支出', '結餘(應收−實際支出)'];
+    sh.getRange(2, c, 1, head.length).setValues([head]).setFontWeight('bold').setBackground('#d9ead3');
+    list.forEach((x, i) => {
+      const r = 3 + i;
+      const tRefs = x.keys.filter(k => cellsOf[k]).map(k => cellsOf[k].total);
+      const aRefs = x.keys.filter(k => cellsOf[k]).map(k => cellsOf[k].actual);
+      const P = colLetter_(c);
+      sh.getRange(r, c).setValue(safeText_(x.p));
+      sh.getRange(r, c + 1).setValue(`${toMD_(x.keys[0].split('|')[0])}~${toMD_(x.keys[x.keys.length - 1].split('|')[0])}`);
+      sh.getRange(r, c + 2).setFormula(`=SUMIFS('${DN}'!$L:$L,'${DN}'!$D:$D,"="&${P}${r},'${DN}'!$C:$C,"${VALID}")`);
+      sh.getRange(r, c + 3).setFormula(`=SUMIFS('${DN}'!$M:$M,'${DN}'!$D:$D,"="&${P}${r},'${DN}'!$C:$C,"${VALID}")`);
+      sh.getRange(r, c + 4).setFormula(tRefs.length ? `=SUM(${tRefs.join(',')})` : '=0');
+      sh.getRange(r, c + 5).setFormula(aRefs.length ? `=SUM(${aRefs.join(',')})` : '=0');
+      const A = colLetter_(c + 5), R = colLetter_(c + 3);
+      sh.getRange(r, c + 6).setFormula(`=IF(${A}${r}=0,"",${R}${r}-${A}${r})`);
+    });
+  });
+
+  SpreadsheetApp.flush();
+  try { SpreadsheetApp.getActive().toast('月統計表已重建', '匯出', 5); } catch (e) {}
+}
+
+// 從既有統計表讀回「實際支出」→ actuals['ymd|item'] = 金額
+function readActuals_(sh, tz, actuals) {
+  const v = sh.getDataRange().getValues();
+  for (let r = 0; r + 6 < v.length; r++) {
+    if (v[r][0] !== '日期' || v[r + 6][0] !== '實際支出') continue;
+    for (let c = 0; c + 2 < v[r].length && v[r][c] === '日期'; c += 4) {
+      if (!(v[r][c + 1] instanceof Date)) continue;
+      const k = ymdOf_(v[r][c + 1], tz) + '|' + String(v[r + 2][c + 1]);
+      if (v[r + 6][c + 2] !== '' && v[r + 6][c + 2] !== null) actuals[k] = v[r + 6][c + 2];
+    }
+  }
+}
+
+
+/* ================= 便當訂購統計表：填入「合班」 =================
+ * 版面：每天一個區塊，「合班」列往上 8 列是日期列（日期在右一欄），
+ *       往上 5 列是餐費列；合班數量寫在「合班」右一欄，金額在右二欄。
+ * 資料來源：訂餐明細中狀態為「有效」的數量與金額，依日期加總。
+ * 訂餐明細裡沒有出現的日期不會動到（保留原本手填的內容）。
+ */
+const STAT_SHEET = '便當訂購統計表';
+const STAT_LABEL = '合班';
+const STAT_DATE_OFFSET = 8;   // 合班列 → 日期列
+const STAT_PRICE_OFFSET = 5;  // 合班列 → 餐費列
+
+// 選單「訂餐工具 → 更新便當訂購統計表（合班）」
+function fillCombinedClass() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const n = fillCombinedClass_(ss, tz_(ss));
+  ss.toast('已更新 ' + n + ' 天的合班數量與金額', STAT_SHEET, 5);
+}
+
+function fillCombinedClass_(ss, tz) {
+  const sh = ss.getSheetByName(STAT_SHEET);
+  if (!sh) return 0;
+
+  // 1) 訂餐明細依日期加總（出現過的日期都建 key，全部被取代時會回填 0）
+  const dSh = ss.getSheetByName(SHEET.DETAILS);
+  const sum = {};
+  if (dSh && dSh.getLastRow() > 1) {
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, DETAIL_HEADERS.length).getValues().forEach(r => {
+      const d = r[D.DATE - 1];
+      if (!(d instanceof Date)) return;
+      const ymd = ymdOf_(d, tz);
+      if (!sum[ymd]) sum[ymd] = { qty: 0, amount: 0 };
+      if (r[D.STATUS - 1] !== VALID) return;
+      sum[ymd].qty += Number(r[D.QTY - 1]) || 0;
+      sum[ymd].amount += Number(r[D.AMOUNT - 1]) || 0;
+    });
+  }
+
+  // 2) 掃描統計表的每個「合班」格，找出區塊日期後寫入
+  const values = sh.getDataRange().getValues();
+  let count = 0;
+  for (let r = STAT_DATE_OFFSET; r < values.length; r++) {
+    for (let c = 0; c + 2 < values[r].length; c++) {
+      if (String(values[r][c]).trim() !== STAT_LABEL) continue;
+      const d = values[r - STAT_DATE_OFFSET][c + 1];
+      if (!(d instanceof Date)) continue;
+      const s = sum[ymdOf_(d, tz)];
+      if (!s) continue;
+      const price = Number(values[r - STAT_PRICE_OFFSET][c + 1]) || 0;
+      sh.getRange(r + 1, c + 2).setValue(s.qty);
+      const amtCell = sh.getRange(r + 1, c + 3);
+      if (price && s.amount === price * s.qty) {
+        amtCell.setFormulaR1C1('=R[-' + STAT_PRICE_OFFSET + ']C[-1]*RC[-1]'); // 維持「餐費 × 數量」公式
+      } else {
+        amtCell.setValue(s.amount);  // 單價不一致時直接填實際金額
+      }
+      count++;
+    }
+  }
+  return count;
+}
+
+/* ================= 便當訂購統計（由訂餐明細整張重建） =================
+ * 版面比照「便當訂購統計表-格式」：一週一排，週一～週五各一個區塊（3 欄 + 1 欄間隔），
+ * U:V 欄為週小計。每個區塊 7 列：日期 / 店家 / 餐點 / 餐費 / 班級標題 / 合班 / 合計。
+ * 店家、餐點、餐費取自「餐點一覽表」；盒數、金額取自「訂餐明細」狀態為「有效」的紀錄。
+ * 格式從「便當訂購統計表-格式」複製；每次執行整張清空重建，請勿在此分頁手動輸入。
+ */
+const BENTO_STAT_SUFFIX = '便當訂購統計表';   // 實際分頁名稱：MMDD-MMDD便當訂購統計表
+const BENTO_TPL_SHEET = '便當訂購統計表-格式';
+const BS = { H: 7, GAP: 1, W: 4, DAYS: 5, SUM_COL: 21, COLS: 22 };
+
+function buildBentoStat() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const res = buildBentoStat_(ss, tz_(ss));
+  ss.toast('已產生「' + res.name + '」，共 ' + res.weeks + ' 週', '匯入完成', 5);
+}
+
+// 分頁名稱：餐點一覽表中「有餐費」的第一天～最後一天（放假、N/A 不算），例如 1130-1210便當訂購統計表
+function bentoSheetName_(menu, days) {
+  let list = menu.filter(m => m.price > 0).map(m => m.ymd);
+  if (!list.length) list = Object.keys(days);
+  if (!list.length) return BENTO_STAT_SUFFIX;
+  list.sort();
+  const mmdd = ymd => ymd.slice(5).replace('-', '');
+  return mmdd(list[0]) + '-' + mmdd(list[list.length - 1]) + BENTO_STAT_SUFFIX;
+}
+
+function buildBentoStat_(ss, tz) {
+  // 1) 依日期彙整：餐點一覽表 → 店家/餐點/餐費；訂餐明細（有效）→ 盒數/金額
+  const days = {};
+  const newDay = () => ({ vendors: [], items: [], price: 0, dVendors: [], dItems: [], dPrice: 0, qty: 0, amount: 0, menuItems: [], byItem: {} });
+  const day = ymd => days[ymd] || (days[ymd] = newDay());
+  const addU = (arr, v) => { v = String(v || '').trim(); if (v && arr.indexOf(v) < 0) arr.push(v); };
+
+  const menu = readMenu_(ss);
+  menu.forEach(m => {
+    const d = day(m.ymd);
+    addU(d.vendors, m.vendor);
+    addU(d.items, m.item);
+    if (!d.price && m.price) d.price = m.price;
+    if (m.item && m.price > 0) d.menuItems.push({ item: m.item, price: m.price });
+  });
+
+  const dSh = ss.getSheetByName(SHEET.DETAILS);
+  if (dSh && dSh.getLastRow() > 1) {
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, DETAIL_HEADERS.length).getValues().forEach(r => {
+      if (r[D.STATUS - 1] !== VALID) return;
+      if (String(r[D.ITEM - 1]).trim() === NO_ORDER) return;     // 不訂餐列不算品項
+      const dt = r[D.DATE - 1];
+      if (!(dt instanceof Date)) return;
+      const d = day(ymdOf_(dt, tz));
+      addU(d.dVendors, r[D.VENDOR - 1]);
+      addU(d.dItems, r[D.ITEM - 1]);
+      if (!d.dPrice) d.dPrice = Number(r[D.PRICE - 1]) || 0;
+      d.qty += Number(r[D.QTY - 1]) || 0;
+      d.amount += Number(r[D.AMOUNT - 1]) || 0;
+      const it = String(r[D.ITEM - 1] || '').trim();
+      const b = d.byItem[it] || (d.byItem[it] = { qty: 0, amount: 0, price: Number(r[D.PRICE - 1]) || 0 });
+      b.qty += Number(r[D.QTY - 1]) || 0;
+      b.amount += Number(r[D.AMOUNT - 1]) || 0;
+    });
+  }
+
+  // 2) 依週分組（key = 該週週一），只收週一～週五
+  const weeks = {};
+  Object.keys(days).forEach(ymd => {
+    const w = dow_(ymd);
+    if (w < 1 || w > 5) return;
+    const mon = addDays_(ymd, 1 - w);
+    (weeks[mon] = weeks[mon] || []).push(ymd);
+  });
+  const mondays = Object.keys(weeks).sort();
+
+  // 3) 準備分頁：已存在就整張清空重建
+  const tpl = ss.getSheetByName(BENTO_TPL_SHEET);
+  const name = bentoSheetName_(menu, days);   // 換新一期菜單會產生新分頁，舊分頁保留
+  let sh = ss.getSheetByName(name);
+  if (sh) {
+    sh.setFrozenRows(0);
+    sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).clearDataValidations();
+    sh.getRange(1, 1, sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    sh.clear();
+  } else {
+    sh = ss.insertSheet(name, tpl ? tpl.getIndex() : ss.getNumSheets());
+  }
+  if (!mondays.length) { addBentoControl_(sh, false); sh.activate(); return { name: name, weeks: 0 }; }
+
+  const band = BS.H + BS.GAP;
+  const totalRows = mondays.length * band;
+  if (sh.getMaxRows() > totalRows + 20) sh.deleteRows(totalRows + 21, sh.getMaxRows() - totalRows - 20);
+  if (sh.getMaxRows() < totalRows) sh.insertRowsAfter(sh.getMaxRows(), totalRows - sh.getMaxRows());
+  if (sh.getMaxColumns() < BS.COLS) sh.insertColumnsAfter(sh.getMaxColumns(), BS.COLS - sh.getMaxColumns());
+
+  // 4) 格式：先做第一週，再整段複製到其他週
+  formatBentoWeek_(sh, tpl);
+  const P = SpreadsheetApp.CopyPasteType.PASTE_FORMAT;
+  const firstBand = sh.getRange(1, 1, band, BS.COLS);
+  for (let wi = 1; wi < mondays.length; wi++) {
+    firstBand.copyTo(sh.getRange(wi * band + 1, 1, band, BS.COLS), P, false);
+  }
+
+  // 5) 值與公式：組成整張陣列一次寫入
+  const grid = [];
+  for (let i = 0; i < totalRows; i++) grid.push(new Array(BS.COLS).fill(''));
+  const weekLines = [];                           // 每週「餐點」格最多幾行，用來調整列高
+  mondays.forEach((mon, wi) => {
+    const r0 = wi * band;
+    const R = k => r0 + k + 1;                     // 區塊第 k 列的實際列號
+    const amtCells = [];
+    let maxLines = 1;
+    for (let k = 0; k < BS.DAYS; k++) {
+      const ymd = addDays_(mon, k);
+      const d = days[ymd] || newDay();
+      const c0 = k * BS.W;
+      const cB = colLetter_(c0 + 2), cC = colLetter_(c0 + 3);
+      const put = (row, vals) => vals.forEach((v, j) => { grid[r0 + row][c0 + j] = v; });
+      // 餐點＋餐費合併為一格（B~C 欄、2 列），一列一個餐點：「餐點($售價) x 份數」
+      // 品項以餐點一覽表為準，訂餐明細中有但菜單已沒有的品項也列出
+      const items = d.menuItems.map(m => ({ item: m.item, price: m.price }));
+      Object.keys(d.byItem).forEach(it => {
+        if (!items.some(x => x.item === it)) items.push({ item: it, price: d.byItem[it].price });
+      });
+      const lines = items.length
+        ? items.map(x => `${x.item}($${x.price}) x ${(d.byItem[x.item] || {}).qty || 0}`)
+        : [(d.items.length ? d.items : d.dItems).join('、')];     // 放假／無供餐：顯示說明文字
+      maxLines = Math.max(maxLines, lines.length);
+      put(0, ['日期', dateOf_(ymd, tz), '']);
+      put(1, ['店家', (d.vendors.length ? d.vendors : d.dVendors).join('、'), '']);
+      put(2, ['餐點', safeText_(lines.join('\n')), '']);
+      put(3, ['', '', '']);
+      put(4, ['班級', '總盒數', '總餐費']);
+      put(5, ['合班', d.qty, d.amount]);
+      put(6, ['合計', '=SUM(' + cB + R(5) + ':' + cB + R(5) + ')', '=SUM(' + cC + R(5) + ':' + cC + R(5) + ')']);
+      amtCells.push(cC + R(6));                     // 週小計一律取合計列的總餐費
+    }
+    weekLines.push(maxLines);
+    const s0 = BS.SUM_COL - 1, sV = colLetter_(BS.SUM_COL + 1);
+    const ws = weeks[mon].sort();
+    grid[r0][s0] = toMD_(ws[0]) + '~' + toMD_(ws[ws.length - 1]);
+    grid[r0 + 4][s0] = '班級'; grid[r0 + 4][s0 + 1] = '總餐費';
+    grid[r0 + 5][s0] = '合班'; grid[r0 + 5][s0 + 1] = '=' + amtCells.join('+');
+    grid[r0 + 6][s0] = '合計'; grid[r0 + 6][s0 + 1] = '=SUM(' + sV + R(5) + ':' + sV + R(5) + ')';
+  });
+  sh.getRange(1, 1, totalRows, BS.COLS).setValues(grid);
+  addBentoControl_(sh, true);
+  // 餐點格多行時加高：每週的餐點兩列（插入功能列後整體下移 2 列）
+  weekLines.forEach((n, wi) => {
+    const h = Math.max(21, Math.ceil(n * 20 / 2) + 4);
+    sh.setRowHeights(wi * band + 3 + 2, 2, h);
+  });
+  sh.activate();
+  return { name: name, weeks: mondays.length };
+}
+
+// 第一週的格式：優先從「便當訂購統計表-格式」複製，失敗時套用預設配色
+function formatBentoWeek_(sh, tpl) {
+  const P = SpreadsheetApp.CopyPasteType.PASTE_FORMAT;
+  const HEAD = '#f8cbad', YEL = '#ffff00';
+  for (let k = 0; k < BS.DAYS; k++) {
+    const c = k * BS.W + 1;
+    let ok = false;
+    if (tpl) {
+      try {
+        tpl.getRange('A1:C5').copyTo(sh.getRange(1, c, 5, 3), P, false);
+        tpl.getRange('A9:C10').copyTo(sh.getRange(6, c, 2, 3), P, false);
+        ok = true;
+      } catch (e) { console.warn('複製區塊格式失敗，改用預設：' + e); }
+    }
+    if (!ok) {
+      sh.getRange(1, c, BS.H, 3).setBorder(true, true, true, true, true, true)
+        .setHorizontalAlignment('center').setVerticalAlignment('middle');
+      sh.getRange(1, c, 5, 1).setBackground(HEAD);
+      sh.getRange(1, c + 1, 2, 2).setBackground(HEAD);
+      sh.getRange(3, c + 1, 2, 2).setBackground(YEL);
+      sh.getRange(5, c, 1, 3).setBackground(HEAD);
+      sh.getRange(7, c, 1, 3).setBackground(HEAD);
+    }
+    // 日期、店家各一列合併 B:C；餐點＋餐費合併成一格（標籤 A3:A4、內容 B3:C4）
+    sh.getRange(1, c + 1, 1, 2).merge();
+    sh.getRange(2, c + 1, 1, 2).merge();
+    sh.getRange(3, c, 2, 1).merge().setVerticalAlignment('middle');
+    sh.getRange(3, c + 1, 2, 2).merge().setWrap(true).setVerticalAlignment('middle')
+      .setHorizontalAlignment('center').setNumberFormat('@');
+    sh.getRange(1, c + 1).setNumberFormat('M"月"d"日"');
+  }
+  const s = BS.SUM_COL;
+  let ok = false;
+  if (tpl) {
+    try {
+      tpl.getRange('U1:V1').copyTo(sh.getRange(1, s, 1, 2), P, false);
+      tpl.getRange('U5:V5').copyTo(sh.getRange(5, s, 1, 2), P, false);
+      tpl.getRange('U9:V10').copyTo(sh.getRange(6, s, 2, 2), P, false);
+      for (let c = 1; c <= BS.COLS; c++) sh.setColumnWidth(c, tpl.getColumnWidth(c));
+      ok = true;
+    } catch (e) { console.warn('複製週小計格式失敗，改用預設：' + e); }
+  }
+  if (!ok) {
+    sh.getRange(1, s, 1, 2).setBackground(HEAD);
+    sh.getRange(5, s, 3, 2).setBorder(true, true, true, true, true, true).setHorizontalAlignment('center');
+    sh.getRange(5, s, 1, 2).setBackground(HEAD);
+    sh.getRange(7, s, 1, 2).setBackground(HEAD);
+  }
+}
+
+/* ---------- 便當訂購統計表：第 1 列「功能」下拉選單 ----------
+ * B1 選「匯入」→ onEdit 觸發 buildBentoStat_，從訂餐明細重新統計
+ * （店家、餐點、餐費取自餐點一覽表）。重建後 B1 會自動清空，可重複使用。
+ */
+const BENTO_ACTION_CELL = 'B1';
+const BENTO_ACTION_IMPORT = '匯入';
+
+function addBentoControl_(sh, shift) {
+  if (shift) sh.insertRowsBefore(1, 2);            // 版面整體下移 2 列，公式會自動跟著調整
+  sh.getRange(1, 1, 2, sh.getMaxColumns()).clearFormat();
+  sh.getRange('A1').setValue('功能').setFontWeight('bold')
+    .setHorizontalAlignment('center').setBackground('#f8cbad');
+  sh.getRange(BENTO_ACTION_CELL).setValue('')
+    .setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireValueInList([BENTO_ACTION_IMPORT], true)
+      .setAllowInvalid(false)
+      .setHelpText('選「匯入」：從訂餐明細重新統計，店家／餐點／餐費取自餐點一覽表')
+      .build())
+    .setBackground('#ffff00').setHorizontalAlignment('center');
+  sh.getRange('C1').setValue('最後匯入：' +
+    Utilities.formatDate(new Date(), tz_(sh.getParent()), 'yyyy-MM-dd HH:mm'));
+  sh.setFrozenRows(1);
+}
+
+// 簡單觸發器：在便當訂購統計表 B1 選「匯入」時執行
+function onEdit(e) {
+  if (!e || !e.range) return;
+  const sh = e.range.getSheet();
+  // 任何「…便當訂購統計表」分頁（不含 -格式）的 B1 都可以按匯入
+  if (!sh.getName().endsWith(BENTO_STAT_SUFFIX) || e.range.getA1Notation() !== BENTO_ACTION_CELL) return;
+  if (e.value !== BENTO_ACTION_IMPORT) return;
+  const ss = e.source;
+  ss.toast('匯入中，請稍候…', '便當訂購統計', 30);
+  const res = buildBentoStat_(ss, tz_(ss));
+  if (res.name !== sh.getName()) e.range.setValue('');   // 在舊一期分頁按的：把舊分頁的選單清回空白
+  ss.toast('已產生「' + res.name + '」，共 ' + res.weeks + ' 週', '匯入完成', 5);
+}
