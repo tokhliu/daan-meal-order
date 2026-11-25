@@ -1,0 +1,5 @@
+# 只上傳 Apps Script 需要的三個檔案，其餘（docs/、backup/、git 設定等）一律不上傳
+**/**
+!程式碼.js
+!Index.html
+!appsscript.json
