@@ -17,10 +17,10 @@ const SHEET = {
 // 訂餐紀錄（一位同學一列）：班級 | 座號 | 姓名 | 各日期欄… | 後五碼 | 匯款金額 | 備註 | 系統欄
 const REC_HEAD_LEFT = ['班級', '座號(僅填寫數字)', '姓名'];
 const REC_HEAD_RIGHT = ['匯款帳號後五碼', '匯款金額',
-  '備註欄 加訂便當請註明日期/數量；有上期退款請註明退款原因及計算明細', '送出時間', 'Email', '訂單編號'];
+  '備註', '送出時間', 'Email', '編號'];
 
 // 新欄位一律加在最後，既有欄位位置（統計公式用到 C/D/H/J/L/M）不可變動
-const DETAIL_HEADERS = ['時間戳記', '訂單編號', '狀態', '期別', '班級', '座號', '姓名',
+const DETAIL_HEADERS = ['時間戳記', '編號', '狀態', '期別', '班級', '座號', '姓名',
   '日期', '店家', '餐點', '單價', '數量', '金額', '匯款帳號後五碼', '訂單總金額', '備註', 'Email'];
 const D = { TIME: 1, ID: 2, STATUS: 3, PERIOD: 4, CLASS: 5, SEAT: 6, NAME: 7,
   DATE: 8, VENDOR: 9, ITEM: 10, PRICE: 11, QTY: 12, AMOUNT: 13,
@@ -79,8 +79,11 @@ function ensureDetailSheet_(ss) {
     sh.insertColumnsAfter(sh.getMaxColumns(), DETAIL_HEADERS.length - sh.getMaxColumns());
   }
   const cur = sh.getRange(1, 1, 1, DETAIL_HEADERS.length).getDisplayValues()[0];
+  const RENAMED = { '訂單編號': '編號' };          // 舊標題 → 新標題（只改標題文字，欄位位置不變）
+  const renamed = cur.some(v => v in RENAMED);
+  if (renamed) cur.forEach((v, i) => { if (v in RENAMED) cur[i] = RENAMED[v]; });
   const missing = cur.some(v => v === '');
-  if (missing) {
+  if (missing || renamed) {
     sh.getRange(1, 1, 1, DETAIL_HEADERS.length)
       .setValues([DETAIL_HEADERS.map((h, i) => cur[i] || h)]).setFontWeight('bold');
   }
@@ -132,6 +135,24 @@ function readConfig_(ss) {
   return { raw: raw, text: text };
 }
 
+// 「設定」的副本通知：可填多個 email，用逗號（全形、半形）、分號、頓號或空白分隔
+// 回傳格式正確、去重後的 email 陣列；格式錯誤的會略過並記錄
+const CC_KEY = '副本通知';
+function ccList_(ss, exclude) {
+  const raw = String(readConfig_(ss).raw[CC_KEY] || '');
+  const seen = {};
+  if (exclude) seen[String(exclude).trim().toLowerCase()] = true;   // 不重複寄給收件人本人
+  const list = [];
+  raw.split(/[,，;；、\s]+/).forEach(s => {
+    const e = s.trim().toLowerCase();
+    if (!e || seen[e]) return;
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) { console.warn('副本通知 email 格式錯誤，已略過：' + s); return; }
+    seen[e] = true;
+    list.push(e);
+  });
+  return list;
+}
+
 function parseDeadline_(v, tz) {
   if (v instanceof Date) return v;
   const m = String(v || '').match(/(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\s+(\d{1,2}):(\d{2})/);
@@ -178,7 +199,16 @@ function readMenu_(ss) {
   return rows;
 }
 
-// 標題中的日期區間（如 11/30-12/10）改成餐點一覽表「有餐費」的第一天～最後一天
+// 期別：菜單有餐費的第一天～最後一天，格式 1130-1218（月日各兩位，與匯出分頁名稱相同）
+// 傳入 yyyy-MM-dd 陣列；沒有日期回傳空字串
+function periodOf_(ymds) {
+  const days = ymds.slice().sort();
+  if (!days.length) return '';
+  const mmdd = ymd => ymd.slice(5).replace('-', '');
+  return mmdd(days[0]) + '-' + mmdd(days[days.length - 1]);
+}
+
+// 標題中的日期區間（如 11/30-12/10）改成餐點一覽表「有餐費」的第一天～最後一天（標題維持 11/30-12/18 格式）
 // 標題裡沒有日期區間時維持原樣
 function titleWithMenuRange_(title, rows) {
   title = String(title || '').trim();
@@ -269,6 +299,7 @@ function getInitData() {
 
   // 2. 設定
   const cfg = readConfig_(ss);
+  delete cfg.text[CC_KEY];                          // 副本通知的 email 不回傳前端，避免外流
   const deadline = parseDeadline_(cfg.raw['截止時間'], tz);
   const closed = !!(deadline && new Date() > deadline);
 
@@ -352,15 +383,23 @@ function submitOrder(form) {
     qOf[m.key] = q;
     if (q > 0) { boxes += q; total += m.price * q; picked.push({ m: m, q: q }); }
   });
-  // 確認信一天一行
+  // 確認信：一個餐點一行，格式「11/30,(一),雞霸王,雙蛋嫩雞飯(蛋全熟),1份,$130」（金額 = 單價 × 份數）
+  // 不訂餐的日子：「12/9,(三),欽豪燒臘,不訂餐」
   recordDays_(init.menu).forEach(d => {
-    const parts = d.idx.map(i => init.menu[i]).filter(m => qOf[m.key] > 0);
-    lines.push(init.menu[d.idx[0]].date + ' ' + (parts.length
-      ? parts.map(m => m.item + ': ' + qOf[m.key] + '份 ($' + (m.price * qOf[m.key]) + ')').join('、')
-      : '不訂餐'));
+    const ms = d.idx.map(i => init.menu[i]);
+    const ymd = ms[0].key.split('|')[0];
+    const day = toMD_(ymd) + ',(' + WEEKDAYS[dow_(ymd)] + ')';
+    const parts = ms.filter(m => qOf[m.key] > 0);
+    if (parts.length) {
+      parts.forEach(m => lines.push([day, m.vendor, m.item, qOf[m.key] + '份', '$' + (m.price * qOf[m.key])].join(',')));
+    } else {
+      lines.push([day, d.vendor, NO_ORDER].join(','));
+    }
   });
 
-  const period = String(init.config['標題'] || '未命名期別').trim();
+  // 期別只記起訖日期（例：11/30-12/18）；確認信主旨仍用網頁標題
+  const period = periodOf_(init.menu.map(m => m.key.split('|')[0])) || '未命名期別';
+  const title = String(init.config['標題'] || '合班晚餐訂購表').trim();
   const now = new Date();
   const orderId = Utilities.formatDate(now, tz, 'yyMMddHHmmss') + '-' + Math.floor(Math.random() * 900 + 100);
   const formattedTime = Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss');
@@ -397,7 +436,8 @@ function submitOrder(form) {
     recordDays_(init.menu).forEach(d => {
       const ms = d.idx.map(i => init.menu[i]);
       const day = dateOf_(ms[0].key.split('|')[0], tz);
-      const head = [now, orderId, VALID, safeText_(period), cls, Number(seat), safeText_(name), day];
+      // 期別前加單引號，避免 11/30-12/18 被試算表當成日期或算式
+      const head = [now, orderId, VALID, "'" + period, cls, Number(seat), safeText_(name), day];
       const parts = ms.filter(m => qOf[m.key] > 0);
       if (parts.length) {
         parts.forEach(m => newRows.push(head.concat(
@@ -421,16 +461,25 @@ function submitOrder(form) {
   // ---- 寄確認信（失敗不影響已存入的訂單） ----
   let mailed = false;
   try {
-    if (MailApp.getRemainingDailyQuota() > 0) {
-      const subject = `【訂餐確認】${period} - ${cls}班 ${name}`;
-      const body = `家長您好，已收到您的晚餐訂購登記（送出時間：${formattedTime}，訂單編號：${orderId}），明細如下：\n\n` +
+    const quota = MailApp.getRemainingDailyQuota();   // 每位收件人（含副本）各算一次
+    if (quota > 0) {
+      const subject = `【訂餐確認】${title} - ${cls}班 ${name}`;
+      const body = `家長您好，已收到您的晚餐訂購登記（送出時間：${formattedTime}，編號：${orderId}），明細如下：\n\n` +
         `學生資料：${cls}班 ${seat}號 ${name}\n\n` +
         `訂購明細：\n${lines.join('\n')}\n\n` +
         `本期應匯款總金額：$${total}\n` +
         `匯款帳號後五碼：${last5}\n` +
         `備註說明：${note || '無'}\n\n` +
         `※ 若需修改內容，請於截止前重新提交表單，訂餐組將以最後一次送出紀錄為準。`;
-      MailApp.sendEmail(email, subject, body);
+      // 密件副本（BCC）寄給「設定」的副本通知；配額不夠寄副本時，至少先寄給家長
+      let cc = [];
+      try { cc = ccList_(ss, email); } catch (e) { console.error('讀取副本通知失敗：' + e); }
+      if (cc.length && quota < 1 + cc.length) {
+        console.warn('寄信配額不足，本次不寄副本：' + cc.join(','));
+        cc = [];
+      }
+      if (cc.length) MailApp.sendEmail(email, subject, body, { bcc: cc.join(',') });
+      else MailApp.sendEmail(email, subject, body);
       mailed = true;
     }
   } catch (err) {
@@ -441,7 +490,7 @@ function submitOrder(form) {
 
 /* ================= 學生晚自習訂餐表（由訂餐明細產生） =================
  * 分頁名稱：MMDD-MMDD晚自習訂餐（菜單有餐費的第一天～最後一天）。已存在就清空重建。
- * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點 N份 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | 送出時間 | Email | 訂單編號
+ * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點($售價) x 份數 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | 送出時間 | Email | 編號
  * 資料來源：訂餐明細中狀態「有效」且日期在目前菜單內的列。
  */
 const STUDENT_SHEET_SUFFIX = '晚自習訂餐';
@@ -476,7 +525,7 @@ function buildStudentOrders_(ss, tz) {
       const k = cls + '|' + seat;
       const s = students[k] || (students[k] = { cls: cls, seat: seat, name: '', cells: days.map(() => []),
         amount: 0, last5: '', note: '', email: '', orderId: '', time: null });
-      // 姓名、後五碼、備註、Email、訂單編號取最晚送出的那筆
+      // 姓名、後五碼、備註、Email、編號取最晚送出的那筆
       const t = r[D.TIME - 1];
       if (!s.time || (t instanceof Date && t >= s.time)) {
         if (t instanceof Date) s.time = t;
@@ -563,7 +612,7 @@ function buildSummary() {
     });
   }
   const menuRows = readMenu_(ss);
-  const curPeriod = titleWithMenuRange_(readConfig_(ss).text['標題'], menuRows) || '未命名期別';
+  const curPeriod = periodOf_(menuRows.filter(m => m.price > 0).map(m => m.ymd)) || '未命名期別';
   menuRows.forEach(m => {
     if (m.price > 0) {
       dayItems[m.ymd] = dayItems[m.ymd] || {};
