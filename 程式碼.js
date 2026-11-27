@@ -1,6 +1,6 @@
 /******************************************************
  * 合班晚餐訂購系統（後端）
- * 分頁：設定 / 餐點一覽表 / 白名單 / 留校同學名單
+ * 分頁：設定 / 餐點一覽表 / 白名單
  *       訂餐紀錄（一位同學一列）/ 訂餐明細（流水帳，統計用）
  *       N月統計（重建產生）
  ******************************************************/
@@ -9,7 +9,6 @@ const SHEET = {
   CONFIG: '設定',
   MENU: '餐點一覽表',
   WHITELIST: '白名單',
-  ROSTER: '留校同學名單',
   ORDERS: '訂餐紀錄',
   DETAILS: '訂餐明細',
 };
@@ -221,25 +220,6 @@ function titleWithMenuRange_(title, rows) {
   return re.test(title) ? title.replace(re, range) : title;
 }
 
-function readRoster_(ss, cfg) {
-  const name = String(cfg.text['留校名單工作表'] || SHEET.ROSTER).trim();
-  const sh = ss.getSheetByName(name);
-  if (!sh || sh.getLastRow() < 2) return null;
-  const v = sh.getDataRange().getDisplayValues();
-  const head = v[0].map(h => String(h));
-  const find = (kw, dft) => { const i = head.findIndex(h => h.indexOf(kw) >= 0); return i >= 0 ? i : dft; };
-  const ci = find('班級', 0), si = find('座號', 1), ni = find('姓名', 2);
-  const list = [];
-  for (let r = 1; r < v.length; r++) {
-    const cls = normClass_(v[r][ci]), seat = normSeat_(v[r][si]);
-    if (!cls || !seat) continue;
-    list.push({ cls: cls, seat: seat, name: String(v[r][ni] || '').trim() });
-  }
-  return { sheetName: name, list: list };
-}
-
-// 日期欄標題，例：11/30(一)-雞霸王
-function menuColTitle_(m) { return `${m.date}-${m.vendor}`; }
 // 依日期分組（訂餐紀錄一天一欄）：[{ date, vendor, idx: [menu 索引] }]
 function recordDays_(menu) {
   const days = [], at = {};
