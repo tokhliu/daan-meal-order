@@ -73,6 +73,11 @@
     <p>此帳號尚未登記在夜自習 LINE 群組名單中。請切換為已登記的家長 Gmail 帳號，或聯繫訂餐組志工協助新增。</p>
   </div>
 
+  <!-- 「設定」的「暫停使用」填 Y 時顯示，表單完全不載入 -->
+  <div id="paused" class="card" style="display:none;">
+    <h2 style="color:#d93025;">目前暫停使用</h2>
+  </div>
+
   <form id="order-form" style="display:none;" onsubmit="handleFormSubmit(event)">
     <div class="card">
       <h1 id="form-title">載入中...</h1>
@@ -193,6 +198,10 @@
 
   function initPage(res) {
     document.getElementById('loading').style.display = 'none';
+    if (res.paused) {
+      document.getElementById('paused').style.display = 'block';
+      return;
+    }
     if (!res.authorized) {
       document.getElementById('unauthorized').style.display = 'block';
       document.getElementById('unauth-email').innerText = res.email || '未登入';

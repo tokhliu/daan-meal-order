@@ -255,10 +255,22 @@ function menuRangeTag_(rows) {
 
 /* ================= 頁面初始資料 ================= */
 
+// 「設定」的暫停使用：填 Y（大小寫、全形都可以）就暫停整個網頁
+const PAUSE_KEY = '暫停使用';
+function isPaused_(cfg) {
+  const v = String(cfg.raw[PAUSE_KEY] == null ? '' : cfg.raw[PAUSE_KEY])
+    .replace(/[Ａ-Ｚａ-ｚ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0)).trim().toUpperCase();
+  return v === 'Y';
+}
+
 function getInitData() {
   const userEmail = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tz = tz_(ss);
+
+  // 0. 暫停使用：不回傳任何訂餐資料，首頁只顯示「目前暫停使用」
+  const cfg = readConfig_(ss);
+  if (isPaused_(cfg)) return { paused: true };
 
   // 1. 白名單：Email | 班級 | 座號 | 姓名
   const wData = getSheetOrThrow_(ss, SHEET.WHITELIST).getDataRange().getValues();
@@ -279,8 +291,7 @@ function getInitData() {
     userProfile = { email: userEmail, className: '', seatNo: '', studentName: '' };
   }
 
-  // 2. 設定
-  const cfg = readConfig_(ss);
+  // 2. 設定（已在步驟 0 讀取）
   delete cfg.text[CC_KEY];                          // 副本通知的 email 不回傳前端，避免外流
   const deadline = parseDeadline_(cfg.raw['截止時間'], tz);
   const closed = !!(deadline && new Date() > deadline);
@@ -331,6 +342,7 @@ function submitOrder(form) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const tz = tz_(ss);
   const init = getInitData();                       // 後端重新取得白名單、設定、菜單
+  if (init.paused) throw new Error('目前暫停使用');
   if (!init.authorized) throw new Error('此帳號未登記在白名單中');
   if (init.closed) throw new Error('本期訂餐已截止');
 
