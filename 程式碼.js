@@ -15,7 +15,7 @@ const SHEET = {
 };
 
 // 訂餐紀錄（一位同學一列）：班級 | 座號 | 姓名 | 各日期欄… | 後五碼 | 匯款金額 | 備註 | 系統欄
-const REC_HEAD_LEFT = ['班級', '座號(僅填寫數字)', '姓名'];
+const REC_HEAD_LEFT = ['班級', '座號', '姓名'];
 const REC_HEAD_RIGHT = ['匯款帳號後五碼', '匯款金額',
   '備註', '送出時間', 'Email', '編號'];
 
@@ -26,6 +26,8 @@ const D = { TIME: 1, ID: 2, STATUS: 3, PERIOD: 4, CLASS: 5, SEAT: 6, NAME: 7,
   DATE: 8, VENDOR: 9, ITEM: 10, PRICE: 11, QTY: 12, AMOUNT: 13,
   LAST5: 14, TOTAL: 15, NOTE: 16, EMAIL: 17 };
 const NO_ORDER = '不訂餐';   // 訂餐明細中「不訂餐」那天的餐點欄文字（數量、金額為 0）
+// 確認信附上的訂餐首頁網址（網頁應用程式的正式部署網址；重新建立部署、網址變了要同步更新）
+const ORDER_PAGE_URL = 'https://script.google.com/macros/s/AKfycbxP5E8ihvpzOusteAkHPm99lb-p7KLXRDR0jfT1BHl_mQ955IgK3hfi90jDEmWPFAtL6A/exec';
 
 const VALID = '有效';
 const REPLACED = '已被取代';
@@ -249,9 +251,9 @@ function recordDays_(menu) {
   });
   return days.map(d => ({ date: d.date, vendor: d.vendors.join(' / '), idx: d.idx }));
 }
-// 欄名：日期-店家（同一天兩種餐也只有一欄）
+// 欄名：第一行日期、第二行店家，例如「12/2(三)\n欽豪燒臘」（同一天兩種餐也只有一欄）
 function recordHeader_(menu) {
-  return REC_HEAD_LEFT.concat(recordDays_(menu).map(d => d.date + '-' + d.vendor), REC_HEAD_RIGHT);
+  return REC_HEAD_LEFT.concat(recordDays_(menu).map(d => d.vendor ? d.date + '\n' + d.vendor : d.date), REC_HEAD_RIGHT);
 }
 
 // 餐點一覽表 → 可訂購清單（只含有餐費的品項）：[{ key: 'ymd|item', date: '11/30(一)', vendor, item, price }]
@@ -470,7 +472,8 @@ function submitOrder(form) {
         `本期應匯款總金額：$${total}\n` +
         `匯款帳號後五碼：${last5}\n` +
         `備註說明：${note || '無'}\n\n` +
-        `※ 若需修改內容，請於截止前重新提交表單，訂餐組將以最後一次送出紀錄為準。`;
+        `※ 若需修改內容，請於截止前重新提交表單，訂餐組將以最後一次送出紀錄為準。\n\n` +
+        `訂餐首頁：${ORDER_PAGE_URL}`;
       // 密件副本（BCC）寄給「設定」的副本通知；配額不夠寄副本時，至少先寄給家長
       let cc = [];
       try { cc = ccList_(ss, email); } catch (e) { console.error('讀取副本通知失敗：' + e); }

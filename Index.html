@@ -76,7 +76,7 @@
   <form id="order-form" style="display:none;" onsubmit="handleFormSubmit(event)">
     <div class="card">
       <h1 id="form-title">載入中...</h1>
-      <!-- 內容取自「設定」分頁的「其他說明」，換行與儲存格相同 -->
+      <!-- 內容取自「設定」分頁的「說明文字」，換行與儲存格相同 -->
       <div class="info-box" id="form-info" style="white-space: pre-wrap; display:none;"></div>
     </div>
 
@@ -202,8 +202,8 @@
     document.getElementById('order-form').style.display = 'block';
     formTitle = res.config['標題'] || '合班晚餐訂購表';
     document.getElementById('form-title').innerText = formTitle;
-    // 首頁說明：「設定」的「其他說明」，保留儲存格內的換行；空白時不顯示說明框
-    const info = String(res.config['其他說明'] || '').replace(/\r\n?/g, '\n').trim();
+    // 首頁說明：「設定」的「說明文字」（舊名「其他說明」也讀得到），保留儲存格內的換行；空白時不顯示說明框
+    const info = String(res.config['說明文字'] || res.config['其他說明'] || '').replace(/\r\n?/g, '\n').trim();
     const infoEl = document.getElementById('form-info');
     infoEl.textContent = info;
     infoEl.style.display = info ? 'block' : 'none';
