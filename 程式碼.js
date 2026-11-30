@@ -13,10 +13,9 @@ const SHEET = {
   DETAILS: '訂餐明細',
 };
 
-// 訂餐紀錄（一位同學一列）：班級 | 座號 | 姓名 | 各日期欄… | 後五碼 | 匯款金額 | 備註 | 系統欄
+// 學生晚自習訂餐表（一位同學一列）：班級 | 座號 | 姓名 | 各日期欄… | 後五碼 | 匯款金額 | 備註 | Email
 const REC_HEAD_LEFT = ['班級', '座號', '姓名'];
-const REC_HEAD_RIGHT = ['匯款帳號後五碼', '匯款金額',
-  '備註', '送出時間', 'Email', '編號'];
+const REC_HEAD_RIGHT = ['匯款帳號後五碼', '匯款金額', '備註', 'Email'];
 
 // 新欄位一律加在最後，既有欄位位置（統計公式用到 C/D/H/J/L/M）不可變動
 const DETAIL_HEADERS = ['時間戳記', '編號', '狀態', '期別', '班級', '座號', '姓名',
@@ -485,7 +484,7 @@ function submitOrder(form) {
 
 /* ================= 學生晚自習訂餐表（由訂餐明細產生） =================
  * 分頁名稱：MMDD-MMDD晚自習訂餐（菜單有餐費的第一天～最後一天）。已存在就清空重建。
- * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點($售價) x 份數 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | 送出時間 | Email | 編號
+ * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點($售價) x 份數 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | Email
  * 資料來源：訂餐明細中狀態「有效」且日期在目前菜單內的列。
  */
 const STUDENT_SHEET_SUFFIX = '晚自習訂餐';
@@ -519,8 +518,8 @@ function buildStudentOrders_(ss, tz) {
       if (!cls || !seat) return;
       const k = cls + '|' + seat;
       const s = students[k] || (students[k] = { cls: cls, seat: seat, name: '', cells: days.map(() => []),
-        amount: 0, last5: '', note: '', email: '', orderId: '', time: null });
-      // 姓名、後五碼、備註、Email、編號取最晚送出的那筆
+        amount: 0, last5: '', note: '', email: '', time: null });
+      // 姓名、後五碼、備註、Email 取最晚送出的那筆
       const t = r[D.TIME - 1];
       if (!s.time || (t instanceof Date && t >= s.time)) {
         if (t instanceof Date) s.time = t;
@@ -528,7 +527,6 @@ function buildStudentOrders_(ss, tz) {
         s.last5 = String(r[D.LAST5 - 1] == null ? '' : r[D.LAST5 - 1]).trim();
         s.note = String(r[D.NOTE - 1] == null ? '' : r[D.NOTE - 1]).trim();
         s.email = String(r[D.EMAIL - 1] == null ? '' : r[D.EMAIL - 1]).trim();
-        s.orderId = String(r[D.ID - 1] || '').trim();
       }
       const item = String(r[D.ITEM - 1] || '').trim();
       const q = Number(r[D.QTY - 1]) || 0;
@@ -548,8 +546,7 @@ function buildStudentOrders_(ss, tz) {
     if (/^\d{1,4}$/.test(last5)) last5 = ('00000' + last5).slice(-5);   // 數字被吃掉的開頭 0 補回
     return [s.cls, Number(s.seat), safeText_(s.name)].concat(
       s.cells.map(c => c.length ? safeText_(c.join('\n')) : NO_ORDER),   // 一列一項餐點
-      [last5 ? "'" + last5 : '', s.amount, safeText_(s.note),
-        s.time ? Utilities.formatDate(s.time, tz, 'yyyy-MM-dd HH:mm:ss') : '', safeText_(s.email), safeText_(s.orderId)]);
+      [last5 ? "'" + last5 : '', s.amount, safeText_(s.note), safeText_(s.email)]);
   });
 
   // 3) 分頁：已存在就清空重建，沒有就新增
