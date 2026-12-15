@@ -218,13 +218,6 @@
     infoEl.style.display = info ? 'block' : 'none';
     document.getElementById('form-bank').innerText = '匯款帳戶：' + (res.config['匯款資訊'] || '');
 
-    // 已過「設定」頁的截止時間 → 停用送出
-    if (res.closed) {
-      const btnClosed = document.getElementById('submit-btn');
-      btnClosed.disabled = true;
-      btnClosed.innerText = '本期已截止';
-    }
-
     // 渲染週曆一覽表
     let calHtml = '<table class="cal-table">';
     res.calendarWeeks.forEach(w => {

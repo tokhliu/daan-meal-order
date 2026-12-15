@@ -24,7 +24,7 @@ const D = { TIME: 1, ID: 2, STATUS: 3, PERIOD: 4, CLASS: 5, SEAT: 6, NAME: 7,
   DATE: 8, VENDOR: 9, ITEM: 10, PRICE: 11, QTY: 12, AMOUNT: 13,
   LAST5: 14, TOTAL: 15, NOTE: 16, EMAIL: 17 };
 const NO_ORDER = '不訂餐';   // 訂餐明細中「不訂餐」那天的餐點欄文字（數量、金額為 0）
-// 確認信附上的訂餐首頁網址（網頁應用程式的正式部署網址；重新建立部署、網址變了要同步更新）
+// 確認信附上的訂餐首頁網址：以「設定」的「訂餐首頁」為準，沒填時才用這個預設值
 const ORDER_PAGE_URL = 'https://script.google.com/macros/s/AKfycbxP5E8ihvpzOusteAkHPm99lb-p7KLXRDR0jfT1BHl_mQ955IgK3hfi90jDEmWPFAtL6A/exec';
 
 const VALID = '有效';
@@ -50,6 +50,7 @@ function onOpen() {
   SpreadsheetApp.getUi().createMenu('匯出')
     // .addItem('重建月統計表', 'buildSummary')   // 暫時隱藏；要恢復時取消此行註解
     .addItem('學生晚自習訂餐表', 'buildStudentOrders')
+    .addItem('單日學生訂餐表', 'buildDayOrders')
     .addItem('便當訂購統計表', 'buildBentoStat')
     .addToUi();
 }
@@ -153,20 +154,62 @@ function ccList_(ss, exclude) {
   return list;
 }
 
-function parseDeadline_(v, tz) {
-  if (v instanceof Date) return v;
-  const m = String(v || '').match(/(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})\s+(\d{1,2}):(\d{2})/);
+// 「設定」裡的本期起訖日與截止時間（變數名稱，可在其他設定文字中用 {$名稱} 引用）
+// 截止時間只用於顯示（{$ORDER_DEADLINE}），網頁和送出都不會因為過了截止時間而停止收件
+const SDATE_KEY = 'MEAL_SDATE';
+const EDATE_KEY = 'MEAL_EDATE';
+const DEADLINE_KEY = 'ORDER_DEADLINE';
+const OLD_DEADLINE_KEY = '截止時間';     // 舊名，也照截止時間的格式顯示
+const HOME_KEY = '訂餐首頁';             // 確認信附的網址；沒填時用 ORDER_PAGE_URL
+
+// 設定值 → { ymd, hm }：日期儲存格或 yyyy-MM-dd、yyyy/M/d（可帶 H:mm）文字；不是日期回傳 null
+function dateParts_(v, tz) {
+  if (v instanceof Date) return { ymd: ymdOf_(v, tz), hm: Utilities.formatDate(v, tz, 'HH:mm') };
+  const m = String(v == null ? '' : v).trim().match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/);
   if (!m) return null;
-  return Utilities.parseDate(`${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`, tz, 'yyyy-M-d H:mm');
+  const ymd = m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  return { ymd: ymd, hm: m[4] ? ('0' + m[4]).slice(-2) + ':' + m[5] : '00:00' };
+}
+
+// 本期起訖日（yyyy-MM-dd）：MEAL_SDATE～MEAL_EDATE，沒填或格式錯誤的一端不限制
+function mealRange_(cfg, tz) {
+  const end = k => {
+    const v = cfg.raw[k];
+    if (v === '' || v == null) return '';
+    const p = dateParts_(v, tz);
+    if (!p) console.warn(`設定 ${k} 不是日期，已忽略：${v}`);
+    return p ? p.ymd : '';
+  };
+  return { from: end(SDATE_KEY), to: end(EDATE_KEY) };
+}
+
+// 設定文字中的 {$名稱} 換成「設定」裡該名稱的值（例：{$MEAL_SDATE} → 12/21）
+// 日期顯示成 mm/dd（個位數補 0，例 01/15）；截止時間或帶時間的日期顯示成 2026-12-19(六) 19:00；其他照儲存格顯示的文字
+// 找不到的名稱維持原樣；副本通知的 email 不提供替換，避免外流
+function configVars_(cfg, tz) {
+  const vars = {};
+  Object.keys(cfg.raw).forEach(k => {
+    if (k === CC_KEY) return;
+    const p = dateParts_(cfg.raw[k], tz);
+    if (!p) { vars[k] = cfg.text[k]; return; }
+    vars[k] = (k === DEADLINE_KEY || k === OLD_DEADLINE_KEY || p.hm !== '00:00')
+      ? `${p.ymd}(${WEEKDAYS[dow_(p.ymd)]}) ${p.hm}`
+      : p.ymd.slice(5).replace('-', '/');             // yyyy-MM-dd → MM/dd（例 01/15）
+  });
+  return vars;
+}
+function fillVars_(text, vars) {
+  return String(text == null ? '' : text).replace(/\{\$\s*([^{}]+?)\s*\}/g,
+    (all, k) => Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : all);
 }
 
 // 讀餐點一覽表：A 日期、B 廠商、C 餐點名稱、D 價格（第 1 列為標題）
-function readMenu_(ss) {
+// 只取「設定」MEAL_SDATE～MEAL_EDATE 之間的日期（沒填就不限制）；cfg 可省略
+function readMenu_(ss, cfg) {
   const tz = tz_(ss);
+  const range = mealRange_(cfg || readConfig_(ss), tz);
   const rng = getSheetOrThrow_(ss, SHEET.MENU).getDataRange();
   const values = rng.getValues(), display = rng.getDisplayValues();
-  const thisYear = Number(Utilities.formatDate(new Date(), tz, 'yyyy'));
-  const thisMonth = Number(Utilities.formatDate(new Date(), tz, 'M'));
   const rows = [];
   for (let r = 1; r < values.length; r++) {
     let ymd = '';
@@ -175,15 +218,11 @@ function readMenu_(ss) {
     } else {
       const m = String(display[r][0] || '').trim().match(/^(?:(\d{4})[\/-])?(\d{1,2})\s*[\/月-]\s*(\d{1,2})/);
       if (!m) continue;
-      let y = m[1] ? Number(m[1]) : thisYear;
       const mon = Number(m[2]), day = Number(m[3]);
-      if (!m[1]) {                       // 沒寫年份：處理跨年菜單
-        const diff = mon - thisMonth;
-        if (diff < -6) y += 1;
-        if (diff > 6) y -= 1;
-      }
+      const y = m[1] ? Number(m[1]) : guessYear_(mon, tz);
       ymd = y + '-' + ('0' + mon).slice(-2) + '-' + ('0' + day).slice(-2);
     }
+    if ((range.from && ymd < range.from) || (range.to && ymd > range.to)) continue;   // 不在本期起訖日內
     // C/D 欄為第一種餐，E/F、G/H… 每兩欄為下一種餐（品項, 價格），同一天可有多種餐點
     // 第一種餐價格為 0 代表放假／無供餐；第二種起需有品項且價格 > 0 才算
     const vendor = String(values[r][1] || '').trim();
@@ -197,6 +236,16 @@ function readMenu_(ss) {
   }
   rows.sort((a, b) => a.ymd < b.ymd ? -1 : a.ymd > b.ymd ? 1 : 0);
   return rows;
+}
+
+// 沒寫年份的月份：與今天相差超過半年就算到前一年／下一年（處理跨年菜單）
+function guessYear_(mon, tz) {
+  const now = new Date();
+  let y = Number(Utilities.formatDate(now, tz, 'yyyy'));
+  const diff = mon - Number(Utilities.formatDate(now, tz, 'M'));
+  if (diff < -6) y += 1;
+  if (diff > 6) y -= 1;
+  return y;
 }
 
 // 期別：菜單有餐費的第一天～最後一天，格式 1130-1218（月日各兩位，與匯出分頁名稱相同）
@@ -292,13 +341,15 @@ function getInitData() {
 
   // 2. 設定（已在步驟 0 讀取）
   delete cfg.text[CC_KEY];                          // 副本通知的 email 不回傳前端，避免外流
-  const deadline = parseDeadline_(cfg.raw['截止時間'], tz);
-  const closed = !!(deadline && new Date() > deadline);
+  // 設定文字中的 {$名稱} 換成對應的設定值（標題、說明文字、匯款資訊…）
+  const titleHasVars = /\{\$/.test(cfg.text['標題'] || '');
+  const vars = configVars_(cfg, tz);
+  Object.keys(cfg.text).forEach(k => { cfg.text[k] = fillVars_(cfg.text[k], vars); });
 
-
-  // 3. 餐點一覽表 → 週曆 + 可訂購清單
-  const rows = readMenu_(ss);
-  cfg.text['標題'] = titleWithMenuRange_(cfg.text['標題'], rows);   // 標題日期改用菜單起訖日（也是期別）
+  // 3. 餐點一覽表（只含本期起訖日內）→ 週曆 + 可訂購清單
+  const rows = readMenu_(ss, cfg);
+  // 舊寫法：標題直接寫日期區間（如 11/30-12/10）時，自動換成菜單起訖日；有用 {$...} 變數就不動
+  if (!titleHasVars) cfg.text['標題'] = titleWithMenuRange_(cfg.text['標題'], rows);
   const byYmd = {}, mondays = {}, menu = orderMenu_(rows);
   rows.forEach(m => {
     const wd = dow_(m.ymd);
@@ -327,7 +378,6 @@ function getInitData() {
     config: cfg.text,
     classMin: CLASS_MIN,
     classMax: CLASS_MAX,
-    closed: closed,
     maxQty: MAX_QTY,
     calendarWeeks: calendarWeeks,
     menu: menu
@@ -343,7 +393,7 @@ function submitOrder(form) {
   const init = getInitData();                       // 後端重新取得白名單、設定、菜單
   if (init.paused) throw new Error('目前暫停使用');
   if (!init.authorized) throw new Error('此帳號未登記在白名單中');
-  if (init.closed) throw new Error('本期訂餐已截止');
+  // 不檢查截止時間：ORDER_DEADLINE 只用於顯示，過了截止時間仍可填寫送出
 
   // ---- 欄位驗證（不信任前端） ----
   const email = (init.user.email || String(form.email || '')).trim().toLowerCase();
@@ -404,18 +454,25 @@ function submitOrder(form) {
     // 表單送出只寫「訂餐明細」；一人一列的訂餐表改由選單「學生晚自習訂餐表」（buildStudentOrders_）從明細產生
     const key = studentKey_(cls, seat);
 
-    // 訂餐明細：重複訂餐時保留舊資料，只把同一位同學（班級＋座號）在本期菜單日期內的
+    // 訂餐明細：重複訂餐時保留舊資料，只把同一位同學（Email＋班級＋座號）在本期菜單日期內的
     // 「有效」舊明細改成「已被取代」，再寫入本次資料（以最後一次送出為準）
+    // 同一個班級＋座號本期已有「其他 Email」的有效明細時拒絕送出（避免打錯座號蓋掉或重複訂到別人的餐）；
+    // 沒有 Email 的舊明細視為同一人，照舊覆蓋
     const dSh = ensureDetailSheet_(ss);
     const menuDays = {};
     init.menu.forEach(m => { menuDays[m.key.split('|')[0]] = true; });
     if (dSh.getLastRow() > 1) {
       const n = dSh.getLastRow() - 1;
-      const v = dSh.getRange(2, 1, n, D.DATE).getValues();
+      const v = dSh.getRange(2, 1, n, D.EMAIL).getValues();
       let changed = false;
       const status = v.map(r => {
         const inMenu = r[D.DATE - 1] instanceof Date && menuDays[ymdOf_(r[D.DATE - 1], tz)];
         if (r[D.STATUS - 1] === VALID && inMenu && studentKey_(r[D.CLASS - 1], r[D.SEAT - 1]) === key) {
+          const rowEmail = String(r[D.EMAIL - 1] || '').trim().toLowerCase();
+          if (rowEmail && rowEmail !== email) {
+            throw new Error(`${cls}班 ${seat}號本期已由其他 Email 登記訂餐。\n` +
+              '請確認班級、座號是否正確；若要修改訂單，請改用當初送出的 Email，或聯絡訂餐組。');
+          }
           changed = true; return [REPLACED];
         }
         return [r[D.STATUS - 1]];
@@ -464,15 +521,15 @@ function submitOrder(form) {
         `匯款帳號後五碼：${last5}\n` +
         `備註說明：${note || '無'}\n\n` +
         `※ 若需修改內容，請於截止前重新提交表單，訂餐組將以最後一次送出紀錄為準。\n\n` +
-        `訂餐首頁：${ORDER_PAGE_URL}`;
-      // 密件副本（BCC）寄給「設定」的副本通知；配額不夠寄副本時，至少先寄給家長
+        `訂餐首頁：${String(init.config[HOME_KEY] || '').trim() || ORDER_PAGE_URL}`;
+      // 副本（CC）寄給「設定」的副本通知；配額不夠寄副本時，至少先寄給家長
       let cc = [];
       try { cc = ccList_(ss, email); } catch (e) { console.error('讀取副本通知失敗：' + e); }
       if (cc.length && quota < 1 + cc.length) {
         console.warn('寄信配額不足，本次不寄副本：' + cc.join(','));
         cc = [];
       }
-      if (cc.length) MailApp.sendEmail(email, subject, body, { bcc: cc.join(',') });
+      if (cc.length) MailApp.sendEmail(email, subject, body, { cc: cc.join(',') });
       else MailApp.sendEmail(email, subject, body);
       mailed = true;
     }
@@ -552,6 +609,17 @@ function buildStudentOrders_(ss, tz) {
   // 3) 分頁：已存在就清空重建，沒有就新增
   const tag = menuRangeTag_(rows);
   const name = tag + STUDENT_SHEET_SUFFIX;
+  const sh = writeStudentSheet_(ss, name, header, values);
+  if (values.length) sh.getRange(2, 4, values.length, days.length).setWrap(true);   // 日期欄多項餐點時自動換行
+  for (let i = 0; i < days.length; i++) sh.setColumnWidth(4 + i, 150);
+  sh.setColumnWidth(4 + days.length + 2, 320);       // 備註欄
+  sh.activate();
+  return { name: name, count: values.length };
+}
+
+// 學生名單類分頁的共用寫法：已存在就清空重建，沒有就新增；
+// 寫入標題（紫底白字）和資料，凍結第 1 列與班級、座號、姓名三欄
+function writeStudentSheet_(ss, name, header, values) {
   let sh = ss.getSheetByName(name);
   if (sh) {
     sh.setFrozenRows(0);
@@ -569,13 +637,134 @@ function buildStudentOrders_(ss, tz) {
     .setWrap(true).setVerticalAlignment('middle').setHorizontalAlignment('center');
   if (values.length) {
     sh.getRange(2, 1, values.length, header.length).setValues(values).setVerticalAlignment('middle');
-    sh.getRange(2, 4, values.length, days.length).setWrap(true);   // 日期欄多項餐點時自動換行
   }
   sh.setFrozenRows(1);
   sh.setFrozenColumns(3);
   sh.setColumnWidth(1, 70); sh.setColumnWidth(2, 90); sh.setColumnWidth(3, 90);
-  for (let i = 0; i < days.length; i++) sh.setColumnWidth(4 + i, 150);
-  sh.setColumnWidth(4 + days.length + 2, 320);       // 備註欄
+  return sh;
+}
+
+/* ================= 單日學生訂餐表（由訂餐明細產生） =================
+ * 選單「匯出 → 單日學生訂餐表」：輸入日期，產生分頁 MMDD學生訂餐表（例：1201學生訂餐表）。已存在就清空重建。
+ * 標題：班級 | 座號 | 姓名 | 米力 | 12/1(二) | 備註
+ * 名單：餐點內容（餐點 x 份數，同一位同學多項時在同一格內換行；沒訂填「不訂餐」）放在 D 欄，E 欄是份數（不同餐點相加，不訂餐為 0）；備註留白
+ * 列出當天有「有效」明細的同學（含選「不訂餐」的），依班級、座號排序。
+ * 名單下方空一列放統計：D 欄「餐點 ($價格)」、E 欄份數、F 欄金額小計，最後一列「總計」。
+ */
+const DAY_SHEET_SUFFIX = '學生訂餐表';
+
+function buildDayOrders() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ui = SpreadsheetApp.getUi();
+  const tz = tz_(ss);
+  const resp = ui.prompt('單日學生訂餐表', '請輸入日期，格式 mmdd（例如 1201）或 yyyymmdd（例如 20261201）；空白＝今天', ui.ButtonSet.OK_CANCEL);
+  if (resp.getSelectedButton() !== ui.Button.OK) return;
+  const input = resp.getResponseText().trim();
+  const rows = readMenu_(ss);
+  const ymd = input ? parseInputDate_(input, rows, tz) : ymdOf_(new Date(), tz);
+  if (!ymd) {
+    ui.alert('看不懂日期「' + input + '」，請輸入 mmdd（例如 1201）或 yyyymmdd（例如 20261201）');
+    return;
+  }
+  const res = buildDayOrders_(ss, tz, ymd, rows);
+  ss.toast('已產生「' + res.name + '」，共 ' + res.count + ' 位同學', '單日學生訂餐表', 5);
+}
+
+// 使用者輸入的日期 → yyyy-MM-dd；只接受 yyyymmdd（20261201）或 mmdd（1201），全形數字也可以
+// 沒寫年份時：餐點一覽表有這一天就用它的年份，否則依今天判斷跨年。格式錯誤或日期不存在回傳空字串
+function parseInputDate_(text, rows, tz) {
+  const s = String(text).trim().replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+  const m = s.match(/^(\d{4})?(\d{2})(\d{2})$/);
+  if (!m) return '';
+  const mon = Number(m[2]), day = Number(m[3]);
+  if (mon < 1 || mon > 12 || day < 1 || day > 31) return '';
+  const md = '-' + ('0' + mon).slice(-2) + '-' + ('0' + day).slice(-2);
+  let y = m[1] ? Number(m[1]) : 0;
+  if (!y) {
+    const hit = rows.find(r => r.ymd.slice(4) === md);
+    y = hit ? Number(hit.ymd.slice(0, 4)) : guessYear_(mon, tz);
+  }
+  const ymd = y + md;
+  return addDays_(ymd, 0) === ymd ? ymd : '';       // 擋掉 2/30 這種不存在的日期
+}
+
+function buildDayOrders_(ss, tz, ymd, rows) {
+  // 店家：以餐點一覽表為準；菜單沒有這天（例如舊期別）就改用訂餐明細裡的店家
+  const vendors = [];
+  const addVendor = v => { v = String(v || '').trim(); if (v && vendors.indexOf(v) < 0) vendors.push(v); };
+  rows.filter(m => m.ymd === ymd && m.price > 0).forEach(m => addVendor(m.vendor));
+  const vendorFromMenu = vendors.length > 0;
+
+  // 1) 讀訂餐明細，依同學（班級＋座號）彙整當天的餐點；同時依「餐點＋單價」統計份數與金額
+  const students = {};
+  const totals = {};                                 // 'item|price' -> { item, price, qty, amount, seq }
+  let seq = 0;
+  const dSh = ss.getSheetByName(SHEET.DETAILS);
+  if (dSh && dSh.getLastRow() > 1) {
+    const width = Math.min(dSh.getMaxColumns(), DETAIL_HEADERS.length);
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, width).getValues().forEach(r => {
+      if (r[D.STATUS - 1] !== VALID) return;
+      const dt = r[D.DATE - 1];
+      if (!(dt instanceof Date) || ymdOf_(dt, tz) !== ymd) return;
+      const cls = normClass_(r[D.CLASS - 1]), seat = normSeat_(r[D.SEAT - 1]);
+      if (!cls || !seat) return;
+      const item = String(r[D.ITEM - 1] || '').trim();
+      const q = Number(r[D.QTY - 1]) || 0;
+      const ordered = item && item !== NO_ORDER && q > 0;
+      if (ordered && !vendorFromMenu) addVendor(r[D.VENDOR - 1]);
+      const k = cls + '|' + seat;
+      const s = students[k] || (students[k] = { cls: cls, seat: seat, name: '', time: null, items: [], qty: 0 });
+      const t = r[D.TIME - 1];                       // 姓名取最晚送出的那筆
+      if (!s.time || (t instanceof Date && t >= s.time)) {
+        if (t instanceof Date) s.time = t;
+        s.name = String(r[D.NAME - 1] || '').trim();
+      }
+      if (!ordered) return;
+      s.items.push(`${item} x ${q}`);
+      s.qty += q;
+      const price = Number(r[D.PRICE - 1]) || 0;
+      const tk = item + '|' + price;
+      const tt = totals[tk] || (totals[tk] = { item: item, price: price, qty: 0, amount: 0, seq: seq++ });
+      tt.qty += q;
+      tt.amount += Number(r[D.AMOUNT - 1]) || price * q;
+    });
+  }
+
+  // 2) 組成表格（依班級、座號排序）
+  const list = Object.keys(students).map(k => students[k]).sort((a, b) =>
+    a.cls < b.cls ? -1 : a.cls > b.cls ? 1 : Number(a.seat) - Number(b.seat));
+  // 標題：班級 | 座號 | 姓名 | 店家（D）| 日期(星期)（E）| 備註（F）
+  // 名單：D 欄餐點內容、E 欄份數（不同餐點相加，不訂餐為 0）；備註欄留白給人手寫
+  const dateText = `${toMD_(ymd)}(${WEEKDAYS[dow_(ymd)]})`;
+  const header = REC_HEAD_LEFT.concat([vendors.join(' / '), dateText, '備註']);
+  const values = list.map(s => [s.cls, Number(s.seat), safeText_(s.name),
+    s.items.length ? safeText_(s.items.join('\n')) : NO_ORDER, s.qty, '']);
+
+  // 3) 分頁：MMDD學生訂餐表
+  const name = ymd.slice(5).replace('-', '') + DAY_SHEET_SUFFIX;
+  const sh = writeStudentSheet_(ss, name, header, values);
+  if (values.length) {
+    sh.getRange(2, 4, values.length, 1).setWrap(true);   // 餐點放 D 欄，多項時自動換行
+    sh.getRangeList([`A2:A${values.length + 1}`, `C2:C${values.length + 1}`]).setHorizontalAlignment('center');   // 班級、姓名置中
+  }
+
+  // 4) 名單下方空一列放統計（D 餐點 ($價格)、E 份數、F 金額小計），最後一列「總計」
+  //    餐點順序依餐點一覽表當天的順序，菜單沒有的排在後面
+  const menuOrder = {};
+  rows.filter(m => m.ymd === ymd).forEach((m, i) => { menuOrder[m.item + '|' + m.price] = i; });
+  const rank = t => { const k = t.item + '|' + t.price; return k in menuOrder ? menuOrder[k] : 1e6 + t.seq; };
+  const sumList = Object.keys(totals).map(k => totals[k]).sort((a, b) => rank(a) - rank(b));
+  const sumRows = sumList.map(t => [safeText_(`${t.item} ($${t.price})`), t.qty, t.amount]);
+  sumRows.push(['總計', sumList.reduce((n, t) => n + t.qty, 0), sumList.reduce((n, t) => n + t.amount, 0)]);
+  const top = values.length + 3;                     // 第 1 列標題、名單、空一列
+  const need = top + sumRows.length - 1;
+  if (sh.getMaxRows() < need) sh.insertRowsAfter(sh.getMaxRows(), need - sh.getMaxRows());
+  if (sh.getMaxColumns() < 6) sh.insertColumnsAfter(sh.getMaxColumns(), 6 - sh.getMaxColumns());
+  sh.getRange(top, 4, sumRows.length, 3).setValues(sumRows).setVerticalAlignment('middle');
+  sh.getRange(top, 5, sumRows.length, 2).setHorizontalAlignment('right');
+  sh.getRange(top + sumRows.length - 1, 4, 1, 3).setFontWeight('bold').setBorder(true, null, null, null, null, null);
+  sh.setColumnWidth(4, 200); sh.setColumnWidth(5, 100); sh.setColumnWidth(6, 160);   // D 放餐點；F 同時是備註欄
+
   sh.activate();
   return { name: name, count: values.length };
 }
