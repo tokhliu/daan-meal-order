@@ -60,6 +60,7 @@
     .radio-option .opt-name { flex: 1 1 0; min-width: 0; text-align: left; overflow-wrap: anywhere; }   /* 名稱完整顯示，太長時自動換行 */
     .qty-wrap { display: flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
     .qty-input { width: 46px !important; padding: 4px 2px !important; text-align: center; }
+    .query-link { color: #1967d2; font-size: 14px; font-weight: bold; }
     .menu-item-box.invalid .radio-group { outline: 2px solid #d93025; outline-offset: 4px; border-radius: 6px; }
   </style>
 </head>
@@ -76,6 +77,7 @@
   <!-- 「設定」的「暫停使用」填 Y 時顯示，表單完全不載入 -->
   <div id="paused" class="card" style="display:none;">
     <h2 style="color:#d93025;">目前暫停使用</h2>
+    <a class="query-link" href="#" target="_top" style="display:none;">🔍 查詢已訂的餐點</a>
   </div>
 
   <form id="order-form" style="display:none;" onsubmit="handleFormSubmit(event)">
@@ -83,6 +85,7 @@
       <h1 id="form-title">載入中...</h1>
       <!-- 內容取自「設定」分頁的「說明文字」，換行與儲存格相同 -->
       <div class="info-box" id="form-info" style="white-space: pre-wrap; display:none;"></div>
+      <a class="query-link" href="#" target="_top" style="display:none; margin-top:10px;">🔍 查詢已訂的餐點</a>
     </div>
 
     <div class="card normal">
@@ -148,10 +151,9 @@
     <p>系統已記錄您的訂單，並寄送一份明細副本至您的信箱。</p>
     <p id="mail-warn" style="color:#d93025; display:none;"></p>
     <div style="display:flex; gap:12px; justify-content:center; flex-wrap:wrap; margin-top:20px;">
-      <button type="button" class="btn-submit" style="background:#5f6368;" onclick="closeWindow()">關閉視窗</button>
       <button type="button" class="btn-submit" style="background:#1967d2;" onclick="backToForm()">回到表單</button>
+      <a class="btn-submit query-link" href="#" target="_top" style="display:none; background:#188038; color:#fff; font-size:16px; text-decoration:none;">🔍 查詢已訂的餐點</a>
     </div>
-    <p id="close-hint" style="color:#5f6368; font-size:14px; display:none;">瀏覽器不允許網頁自行關閉，請直接關閉此分頁或視窗。</p>
   </div>
 </div>
 
@@ -198,6 +200,8 @@
 
   function initPage(res) {
     document.getElementById('loading').style.display = 'none';
+    // 訂餐查詢頁連結（暫停使用時也顯示）
+    if (res.queryUrl) document.querySelectorAll('.query-link').forEach(a => { a.href = res.queryUrl; a.style.display = 'inline-block'; });
     if (res.paused) {
       document.getElementById('paused').style.display = 'block';
       return;
@@ -458,7 +462,6 @@
         saveEmail(payload.email);                // 記住 Email，下次自動帶入
         document.getElementById('order-form').style.display = 'none';
         document.getElementById('success-msg').style.display = 'block';
-        document.getElementById('close-hint').style.display = 'none';
         const warn = document.getElementById('mail-warn');
         if (res && !res.mailed) {
           warn.innerText = '⚠️ 確認信寄送失敗，但訂單已記錄（編號 ' + res.orderId + '，金額 $' + res.total + '），請截圖本頁保存。';
@@ -474,13 +477,6 @@
         alert('送出失敗：' + err.message);
       })
       .submitOrder(payload);
-  }
-
-  // 關閉視窗：瀏覽器只允許關閉由程式開啟的視窗，關不掉時顯示提示
-  function closeWindow() {
-    try { window.top.close(); } catch (e) {}
-    try { window.close(); } catch (e) {}
-    setTimeout(() => { document.getElementById('close-hint').style.display = 'block'; }, 300);
   }
 
   // 回到表單：保留剛才填寫的內容，可修改後再送出（以最後一次送出為準）

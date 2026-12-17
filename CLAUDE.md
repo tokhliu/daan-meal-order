@@ -3,7 +3,7 @@
 綁定在 Google 試算表上的 Apps Script 網頁應用程式，用 clasp 管理。完整的架構、分頁規格、流程和已知問題請看 [docs/系統分析紀錄.md](docs/系統分析紀錄.md)。
 
 ## 檔案
-- `程式碼.js`：後端（GAS V8）；`Index.html`：前端單頁表單；`appsscript.json`：專案設定。只有這三個檔會被 `clasp push` 上傳（見 `.claspignore`）。
+- `程式碼.js`：後端（GAS V8）；`Index.html`：前端單頁表單；`Query.html`：訂餐查詢頁（網址加 `?page=query`）；`appsscript.json`：專案設定。只有這四個檔會被 `clasp push` 上傳（見 `.claspignore`）。
 - `docs/`：說明文件。必要分頁與欄位格式見 [docs/試算表分頁說明.md](docs/試算表分頁說明.md)；改動分頁名稱或欄位位置時要同步更新它。
 - `backup/`：舊版備份與試算表範例檔，**不會被執行**，也不進 git（可能含個資），修改時不要參考它。
 

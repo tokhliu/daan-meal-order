@@ -39,9 +39,19 @@ const CHECK_WHITELIST = false;
 
 /* ================= 網頁 ================= */
 
-function doGet() {
-  return HtmlService.createHtmlOutputFromFile('Index')
-    .setTitle('合班晚餐訂購系統')
+// ?page=query 開訂餐查詢頁（Query.html，帶入訂餐首頁網址），其他一律開訂餐頁（Index.html）
+function doGet(e) {
+  const query = e && e.parameter && e.parameter.page === 'query';
+  let page;
+  if (query) {
+    const t = HtmlService.createTemplateFromFile('Query');
+    t.homeUrl = homeUrl_(readConfig_(SpreadsheetApp.getActiveSpreadsheet()));
+    page = t.evaluate();
+  } else {
+    page = HtmlService.createHtmlOutputFromFile('Index');
+  }
+  return page
+    .setTitle(query ? '訂餐查詢' : '合班晚餐訂購系統')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
@@ -101,7 +111,8 @@ function addDays_(ymd, n) {
   const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
   return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2) + '-' + ('0' + d.getUTCDate()).slice(-2);
 }
-function toMD_(ymd) { const p = ymdParts_(ymd); return p[1] + '/' + p[2]; }
+// yyyy-MM-dd → MM/dd，月、日一律補 0（例 01/05、12/02）；網頁、確認信、查詢、匯出表的日期都用這個格式
+function toMD_(ymd) { return ymd.slice(5).replace('-', '/'); }
 function ymdOf_(date, tz) { return Utilities.formatDate(date, tz, 'yyyy-MM-dd'); }
 function dateOf_(ymd, tz) { return Utilities.parseDate(ymd, tz, 'yyyy-MM-dd'); }
 
@@ -165,6 +176,10 @@ const DEADLINE_KEY = 'ORDER_DEADLINE';
 const OLD_DEADLINE_KEY = '截止時間';     // 舊名，也照截止時間的格式顯示
 const HOME_KEY = '訂餐首頁';             // 確認信附的網址；沒填時用 ORDER_PAGE_URL
 
+function homeUrl_(cfg) { return String(cfg.raw[HOME_KEY] || '').trim() || ORDER_PAGE_URL; }
+// 訂餐查詢頁網址：訂餐首頁去掉原本的 ?、# 參數後加上 ?page=query
+function queryUrl_(cfg) { return homeUrl_(cfg).split(/[?#]/)[0] + '?page=query'; }
+
 // 設定值 → { ymd, hm }：日期儲存格或 yyyy-MM-dd、yyyy/M/d（可帶 H:mm）文字；不是日期回傳 null
 function dateParts_(v, tz) {
   if (v instanceof Date) return { ymd: ymdOf_(v, tz), hm: Utilities.formatDate(v, tz, 'HH:mm') };
@@ -197,7 +212,7 @@ function configVars_(cfg, tz) {
     if (!p) { vars[k] = cfg.text[k]; return; }
     vars[k] = (k === DEADLINE_KEY || k === OLD_DEADLINE_KEY || p.hm !== '00:00')
       ? `${p.ymd}(${WEEKDAYS[dow_(p.ymd)]}) ${p.hm}`
-      : p.ymd.slice(5).replace('-', '/');             // yyyy-MM-dd → MM/dd（例 01/15）
+      : toMD_(p.ymd);                                 // MM/dd（例 01/15）
   });
   return vars;
 }
@@ -282,7 +297,7 @@ function recordDays_(menu) {
   });
   return days.map(d => ({ date: d.date, vendor: d.vendors.join(' / '), idx: d.idx }));
 }
-// 欄名：第一行日期、第二行店家，例如「12/2(三)\n欽豪燒臘」（同一天兩種餐也只有一欄）
+// 欄名：第一行日期、第二行店家，例如「12/02(三)\n欽豪燒臘」（同一天兩種餐也只有一欄）
 function recordHeader_(menu) {
   return REC_HEAD_LEFT.concat(recordDays_(menu).map(d => d.vendor ? d.date + '\n' + d.vendor : d.date), REC_HEAD_RIGHT);
 }
@@ -321,7 +336,7 @@ function getInitData() {
 
   // 0. 暫停使用：不回傳任何訂餐資料，首頁只顯示「目前暫停使用」
   const cfg = readConfig_(ss);
-  if (isPaused_(cfg)) return { paused: true };
+  if (isPaused_(cfg)) return { paused: true, queryUrl: queryUrl_(cfg) };   // 暫停時仍提供查詢頁連結
 
   // 1. 白名單：Email | 班級 | 座號 | 姓名
   const wData = getSheetOrThrow_(ss, SHEET.WHITELIST).getDataRange().getValues();
@@ -384,7 +399,8 @@ function getInitData() {
     classMax: CLASS_MAX,
     maxQty: MAX_QTY,
     calendarWeeks: calendarWeeks,
-    menu: menu
+    menu: menu,
+    queryUrl: queryUrl_(cfg)
   };
 }
 
@@ -431,7 +447,7 @@ function submitOrder(form) {
     if (q > 0) { boxes += q; total += m.price * q; picked.push({ m: m, q: q }); }
   });
   // 確認信：一個餐點一行，格式「11/30,(一),雞霸王,雙蛋嫩雞飯(蛋全熟),1份,$130」（金額 = 單價 × 份數）
-  // 不訂餐的日子：「12/9,(三),欽豪燒臘,不訂餐」
+  // 不訂餐的日子：「12/09,(三),欽豪燒臘,不訂餐」
   recordDays_(init.menu).forEach(d => {
     const ms = d.idx.map(i => init.menu[i]);
     const ymd = ms[0].key.split('|')[0];
@@ -543,6 +559,74 @@ function submitOrder(form) {
   return { success: true, mailed: mailed, orderId: orderId, total: total };
 }
 
+/* ================= 訂餐查詢（Query.html，網址加 ?page=query） =================
+ * 依班級＋座號查「訂餐明細」中狀態「有效」的列；日期選填，沒填就查本期 MEAL_SDATE～MEAL_EDATE。
+ * 不需驗證身分、任何人都能查，所以只回傳日期、店家、餐點、單價、份數、金額，
+ * 不回傳姓名、Email、匯款帳號後五碼、備註、編號。只讀不寫，不加鎖，暫停使用時也能查。
+ */
+function queryOrders(q) {
+  q = q || {};
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = tz_(ss);
+
+  // ---- 欄位驗證（不信任前端） ----
+  const cls = String(q.className == null ? '' : q.className).trim();
+  if (!/^\d{3}$/.test(cls) || Number(cls) < CLASS_MIN || Number(cls) > CLASS_MAX) {
+    throw new Error(`班級需為 ${CLASS_MIN}～${CLASS_MAX}`);
+  }
+  const seatRaw = String(q.seatNo == null ? '' : q.seatNo).trim();
+  if (!/^[1-9]\d{0,2}$/.test(seatRaw)) throw new Error('座號需為正整數');
+  const seat = normSeat_(seatRaw);
+  const date = String(q.date == null ? '' : q.date).trim();
+  let from, to;
+  if (date) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || addDays_(date, 0) !== date) throw new Error('日期格式不正確');
+    from = to = date;
+  } else {
+    const r = mealRange_(readConfig_(ss), tz);     // 沒填的一端不限制
+    from = r.from; to = r.to;
+  }
+
+  // ---- 讀訂餐明細 ----
+  const key = studentKey_(cls, seat);
+  const found = [];
+  const dSh = ss.getSheetByName(SHEET.DETAILS);
+  if (dSh && dSh.getLastRow() > 1) {
+    const width = Math.min(dSh.getMaxColumns(), DETAIL_HEADERS.length);
+    dSh.getRange(2, 1, dSh.getLastRow() - 1, width).getValues().forEach((r, i) => {
+      if (r[D.STATUS - 1] !== VALID) return;
+      if (studentKey_(r[D.CLASS - 1], r[D.SEAT - 1]) !== key) return;
+      const dt = r[D.DATE - 1];
+      if (!(dt instanceof Date)) return;
+      const ymd = ymdOf_(dt, tz);
+      if ((from && ymd < from) || (to && ymd > to)) return;
+      const item = String(r[D.ITEM - 1] || '').trim();
+      const qty = Number(r[D.QTY - 1]) || 0;
+      const price = Number(r[D.PRICE - 1]) || 0;
+      const ordered = item && item !== NO_ORDER && qty > 0;
+      found.push({ ymd: ymd, i: i,
+        vendor: String(r[D.VENDOR - 1] || '').trim(),
+        item: ordered ? item : NO_ORDER,
+        price: ordered ? price : 0,
+        qty: ordered ? qty : 0,
+        amount: ordered ? (Number(r[D.AMOUNT - 1]) || price * qty) : 0 });
+    });
+  }
+  // 依日期排序，同一天照明細原本的順序；回傳前端只用文字和數字（不能有 Date）
+  found.sort((a, b) => a.ymd < b.ymd ? -1 : a.ymd > b.ymd ? 1 : a.i - b.i);
+  const rows = found.map(f => ({ date: `${toMD_(f.ymd)}(${WEEKDAYS[dow_(f.ymd)]})`,
+    vendor: f.vendor, item: f.item, price: f.price, qty: f.qty, amount: f.amount }));
+
+  const range = date ? toMD_(date)
+    : (from || to) ? `${from ? toMD_(from) : ''}～${to ? toMD_(to) : ''}` : '全部日期';
+  return {
+    title: `${cls}班 ${seat}號，${range}`,
+    rows: rows,
+    boxes: rows.reduce((n, r) => n + r.qty, 0),
+    total: rows.reduce((n, r) => n + r.amount, 0)
+  };
+}
+
 /* ================= 學生晚自習訂餐表（由訂餐明細產生） =================
  * 分頁名稱：MMDD-MMDD晚自習訂餐（菜單有餐費的第一天～最後一天）。已存在就清空重建。
  * 一位同學一列：班級 | 座號 | 姓名 | 各日期欄（餐點($售價) x 份數 / 不訂餐）| 後五碼 | 匯款金額 | 備註 | Email
@@ -650,7 +734,7 @@ function writeStudentSheet_(ss, name, header, values) {
 
 /* ================= 單日學生訂餐表（由訂餐明細產生） =================
  * 選單「匯出 → 單日學生訂餐表」：輸入日期，產生分頁 MMDD學生訂餐表（例：1201學生訂餐表）。已存在就清空重建。
- * 標題：班級 | 座號 | 姓名 | 米力 | 12/1(二) | 備註
+ * 標題：班級 | 座號 | 姓名 | 米力 | 12/01(二) | 備註
  * 名單：餐點內容（餐點 x 份數，同一位同學多項時在同一格內換行；沒訂填「不訂餐」）放在 D 欄，E 欄是份數（不同餐點相加，不訂餐為 0）；備註留白
  * 列出當天有「有效」明細的同學（含選「不訂餐」的），依班級、座號排序。
  * 名單下方空一列放統計：D 欄「餐點 ($價格)」、E 欄份數、F 欄金額小計，最後一列「總計」。
