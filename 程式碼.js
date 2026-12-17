@@ -154,6 +154,9 @@ function ccList_(ss, exclude) {
   return list;
 }
 
+// 「設定」的 ADMIN：每日學生訂餐表（dailyExportAndEmail）的收件人；和副本通知一樣不回傳前端、不提供變數替換
+const ADMIN_KEY = 'ADMIN';
+
 // 「設定」裡的本期起訖日與截止時間（變數名稱，可在其他設定文字中用 {$名稱} 引用）
 // 截止時間只用於顯示（{$ORDER_DEADLINE}），網頁和送出都不會因為過了截止時間而停止收件
 const SDATE_KEY = 'MEAL_SDATE';
@@ -189,7 +192,7 @@ function mealRange_(cfg, tz) {
 function configVars_(cfg, tz) {
   const vars = {};
   Object.keys(cfg.raw).forEach(k => {
-    if (k === CC_KEY) return;
+    if (k === CC_KEY || k === ADMIN_KEY) return;
     const p = dateParts_(cfg.raw[k], tz);
     if (!p) { vars[k] = cfg.text[k]; return; }
     vars[k] = (k === DEADLINE_KEY || k === OLD_DEADLINE_KEY || p.hm !== '00:00')
@@ -340,7 +343,8 @@ function getInitData() {
   }
 
   // 2. 設定（已在步驟 0 讀取）
-  delete cfg.text[CC_KEY];                          // 副本通知的 email 不回傳前端，避免外流
+  delete cfg.text[CC_KEY];                          // 副本通知、ADMIN 的 email 不回傳前端，避免外流
+  delete cfg.text[ADMIN_KEY];
   // 設定文字中的 {$名稱} 換成對應的設定值（標題、說明文字、匯款資訊…）
   const titleHasVars = /\{\$/.test(cfg.text['標題'] || '');
   const vars = configVars_(cfg, tz);
@@ -1262,4 +1266,88 @@ function onEdit(e) {
   const res = buildBentoStat_(ss, tz_(ss));
   if (res.name !== sh.getName()) e.range.setValue('');   // 在舊一期分頁按的：把舊分頁的選單清回空白
   ss.toast('已產生「' + res.name + '」，共 ' + res.weeks + ' 週', '匯入完成', 5);
+}
+
+function dailyExportAndEmail() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = tz_(ss);
+  const today = new Date(); 
+  // const today = new Date('2026-12-21T06:00:00+08:00'); // 測試時改用: new Date('2026-12-21T06:00:00+08:00')
+  const day = today.getDay(); // 0=週日, 6=週六
+
+  // 1. 排除週末（如有國定假日陣列可一併在此判斷 return）
+  if (day === 0 || day === 6) return;
+
+  const todayStr = Utilities.formatDate(today, tz, 'yyyy-MM-dd');
+
+  // 2. 檢查是否在 MEAL_SDATE ~ MEAL_EDATE 期間
+  const settings = ss.getSheetByName('設定').getDataRange().getValues();
+  let sDate = '', eDate = '';
+  settings.forEach(r => {
+    if (r[0] === 'MEAL_SDATE') sDate = r[1] instanceof Date ? Utilities.formatDate(r[1], tz, 'yyyy-MM-dd') : String(r[1]).trim();
+    if (r[0] === 'MEAL_EDATE') eDate = r[1] instanceof Date ? Utilities.formatDate(r[1], tz, 'yyyy-MM-dd') : String(r[1]).trim();
+  });
+  if (!sDate || !eDate || todayStr < sDate || todayStr > eDate) return;
+
+  // 3. 直接呼叫底層函式產生單日學生訂餐表（避開 ui.prompt）
+  const rows = readMenu_(ss);
+  const ymd = ymdOf_(today, tz);
+  const res = buildDayOrders_(ss, tz, ymd, rows);
+  // 收件人：「設定」ADMIN 為主要收件人，副本通知為副本（CC）；ADMIN 沒填時改寄給副本通知
+  // 都沒填時寄給試算表擁有者（共用雲端硬碟的檔案沒有擁有者，改寄給執行觸發器的帳號）
+  // 無資料、找不到分頁的通知信只寄給 ADMIN（沒填時寄給擁有者），不寄副本通知
+  const admin = String(readConfig_(ss).raw[ADMIN_KEY] || '').trim();
+  const recipient = ccList_(ss, admin).join(',');
+  const ownerEmail = () => {
+    const owner = ss.getOwner();
+    return (owner && owner.getEmail()) || Session.getEffectiveUser().getEmail() || '';
+  };
+  const notify = (subject, body) => {
+    const to = admin || ownerEmail();
+    if (!to) throw new Error('「設定」的 ADMIN 沒有填 email，也取不到試算表擁有者的 email，無法寄送通知信');
+    MailApp.sendEmail(to, subject, body);
+  };
+
+  // 4. 若無資料則寄通知信（只寄 ADMIN）
+  if (!res || !res.count) {
+    notify(`[訂餐通知] ${todayStr} 無訂餐資料`,
+      `今日（${todayStr}）在訂餐期間內，但查無有效訂餐資料。`);
+    return;
+  }
+
+  // 5. 匯出該工作表為 XLSX 並寄出（找不到分頁時只通知 ADMIN）
+  const targetSheet = ss.getSheetByName(res.name);
+  if (!targetSheet) {
+    notify(`[訂餐通知] ${todayStr} 找不到匯出工作表`,
+      `已執行匯出，但找不到工作表「${res.name}」，請檢查試算表。`);
+    return;
+  }
+
+  const url = `https://docs.google.com/spreadsheets/d/${ss.getId()}/export?format=xlsx&gid=${targetSheet.getSheetId()}`;
+  const token = ScriptApp.getOAuthToken();
+  const blob = UrlFetchApp.fetch(url, {
+    headers: { Authorization: `Bearer ${token}` }
+  }).getBlob().setName(`${res.name}.xlsx`);
+
+  const to = admin || recipient || ownerEmail();
+  if (!to) throw new Error('「設定」的 ADMIN 和副本通知都沒有填 email，也取不到試算表擁有者的 email，無法寄送單日學生訂餐表');
+  const mail = {
+    to: to,
+    subject: `[ ${todayStr} 合班晚自習學生訂餐一覽表] `,
+    body: `附件為 ${todayStr} 單日合班晚自習的學生訂餐一覽表（共 ${res.count} 位同學）, 注意這不一定是參加合班晚自習的所有學生名單。`,
+    attachments: [blob],
+  };
+  if (admin && recipient) mail.cc = recipient;
+  MailApp.sendEmail(mail);
+}
+
+// 執行一次建立trigger , 會在每天早上6點自動執行 dailyExportAndEmail
+function setupTrigger() {
+  ScriptApp.newTrigger('dailyExportAndEmail')
+    .timeBased()
+    .everyDays(1)
+    .atHour(6)
+    .nearMinute(0)
+    .inTimezone('Asia/Taipei')
+    .create();
 }
