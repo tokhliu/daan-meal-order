@@ -560,71 +560,33 @@ function submitOrder(form) {
 }
 
 /* ================= 訂餐查詢（Query.html，網址加 ?page=query） =================
- * 依班級＋座號查「訂餐明細」中狀態「有效」的列；日期選填，沒填就查本期 MEAL_SDATE～MEAL_EDATE。
- * 不需驗證身分、任何人都能查，所以只回傳日期、店家、餐點、單價、份數、金額，
- * 不回傳姓名、Email、匯款帳號後五碼、備註、編號。只讀不寫，不加鎖，暫停使用時也能查。
+ * 不用輸入：列出本期（菜單 MEAL_SDATE～MEAL_EDATE 內有餐費的日子）所有有訂餐明細的同學，
+ * 一位同學一列：班級 | 座號 | 姓名（部分遮蔽）| 各日期欄（餐點 x 份數，沒訂為不訂餐）。
+ * 資料和「學生晚自習訂餐表」相同（collectStudentOrders_）。不需驗證身分、任何人都能看，
+ * 所以姓名只回傳遮蔽後的文字，不回傳 Email、匯款帳號後五碼、備註、編號、單價、金額。
+ * 只讀不寫，不加鎖，暫停使用時也能查。
  */
-function queryOrders(q) {
-  q = q || {};
+function queryOrders() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const tz = tz_(ss);
-
-  // ---- 欄位驗證（不信任前端） ----
-  const cls = String(q.className == null ? '' : q.className).trim();
-  if (!/^\d{3}$/.test(cls) || Number(cls) < CLASS_MIN || Number(cls) > CLASS_MAX) {
-    throw new Error(`班級需為 ${CLASS_MIN}～${CLASS_MAX}`);
-  }
-  const seatRaw = String(q.seatNo == null ? '' : q.seatNo).trim();
-  if (!/^[1-9]\d{0,2}$/.test(seatRaw)) throw new Error('座號需為正整數');
-  const seat = normSeat_(seatRaw);
-  const date = String(q.date == null ? '' : q.date).trim();
-  let from, to;
-  if (date) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || addDays_(date, 0) !== date) throw new Error('日期格式不正確');
-    from = to = date;
-  } else {
-    const r = mealRange_(readConfig_(ss), tz);     // 沒填的一端不限制
-    from = r.from; to = r.to;
-  }
-
-  // ---- 讀訂餐明細 ----
-  const key = studentKey_(cls, seat);
-  const found = [];
-  const dSh = ss.getSheetByName(SHEET.DETAILS);
-  if (dSh && dSh.getLastRow() > 1) {
-    const width = Math.min(dSh.getMaxColumns(), DETAIL_HEADERS.length);
-    dSh.getRange(2, 1, dSh.getLastRow() - 1, width).getValues().forEach((r, i) => {
-      if (r[D.STATUS - 1] !== VALID) return;
-      if (studentKey_(r[D.CLASS - 1], r[D.SEAT - 1]) !== key) return;
-      const dt = r[D.DATE - 1];
-      if (!(dt instanceof Date)) return;
-      const ymd = ymdOf_(dt, tz);
-      if ((from && ymd < from) || (to && ymd > to)) return;
-      const item = String(r[D.ITEM - 1] || '').trim();
-      const qty = Number(r[D.QTY - 1]) || 0;
-      const price = Number(r[D.PRICE - 1]) || 0;
-      const ordered = item && item !== NO_ORDER && qty > 0;
-      found.push({ ymd: ymd, i: i,
-        vendor: String(r[D.VENDOR - 1] || '').trim(),
-        item: ordered ? item : NO_ORDER,
-        price: ordered ? price : 0,
-        qty: ordered ? qty : 0,
-        amount: ordered ? (Number(r[D.AMOUNT - 1]) || price * qty) : 0 });
-    });
-  }
-  // 依日期排序，同一天照明細原本的順序；回傳前端只用文字和數字（不能有 Date）
-  found.sort((a, b) => a.ymd < b.ymd ? -1 : a.ymd > b.ymd ? 1 : a.i - b.i);
-  const rows = found.map(f => ({ date: `${toMD_(f.ymd)}(${WEEKDAYS[dow_(f.ymd)]})`,
-    vendor: f.vendor, item: f.item, price: f.price, qty: f.qty, amount: f.amount }));
-
-  const range = date ? toMD_(date)
-    : (from || to) ? `${from ? toMD_(from) : ''}～${to ? toMD_(to) : ''}` : '全部日期';
+  const data = collectStudentOrders_(ss, tz_(ss));
+  const days = data.days.map(d => ({ date: d.date, vendor: d.vendor }));
+  const ymds = data.menu.map(m => m.key.split('|')[0]).sort();
   return {
-    title: `${cls}班 ${seat}號，${range}`,
-    rows: rows,
-    boxes: rows.reduce((n, r) => n + r.qty, 0),
-    total: rows.reduce((n, r) => n + r.amount, 0)
+    range: ymds.length ? `${toMD_(ymds[0])}～${toMD_(ymds[ymds.length - 1])}` : '',
+    days: days,
+    students: data.list.map(s => ({
+      cls: s.cls, seat: s.seat, name: maskName_(s.name),
+      cells: s.cells.map(c => c.map(x => `${x.item} x ${x.qty}`))    // 空陣列＝不訂餐
+    }))
   };
+}
+
+// 姓名遮蔽：兩個字遮第二字（李○），三個字以上留頭尾（徐○晴、歐○○明）；一個字或空白照原樣
+function maskName_(name) {
+  const c = Array.from(String(name || '').trim());
+  if (c.length <= 1) return c.join('');
+  if (c.length === 2) return c[0] + '○';
+  return c[0] + '○'.repeat(c.length - 2) + c[c.length - 1];
 }
 
 /* ================= 學生晚自習訂餐表（由訂餐明細產生） =================
@@ -641,9 +603,38 @@ function buildStudentOrders() {
 }
 
 function buildStudentOrders_(ss, tz) {
+  const data = collectStudentOrders_(ss, tz);
+  const rows = data.rows, menu = data.menu, days = data.days, list = data.list;
+  if (!menu.length) throw new Error('餐點一覽表沒有可訂購的餐點');
+  const header = recordHeader_(menu);
+  const values = list.map(s => {
+    let last5 = s.last5;
+    if (/^\d{1,4}$/.test(last5)) last5 = ('00000' + last5).slice(-5);   // 數字被吃掉的開頭 0 補回
+    return [s.cls, Number(s.seat), safeText_(s.name)].concat(
+      s.cells.map(c => c.length                                        // 一列一項餐點：餐點($售價) x 份數
+        ? safeText_(c.map(x => `${x.item}($${x.price}) x ${x.qty}`).join('\n')) : NO_ORDER),
+      [last5 ? "'" + last5 : '', s.amount, safeText_(s.note), safeText_(s.email)]);
+  });
+
+  // 分頁：已存在就清空重建，沒有就新增
+  const tag = menuRangeTag_(rows);
+  const name = tag + STUDENT_SHEET_SUFFIX;
+  const sh = writeStudentSheet_(ss, name, header, values);
+  if (values.length) sh.getRange(2, 4, values.length, days.length).setWrap(true);   // 日期欄多項餐點時自動換行
+  for (let i = 0; i < days.length; i++) sh.setColumnWidth(4 + i, 150);
+  sh.setColumnWidth(4 + days.length + 2, 320);       // 備註欄
+  sh.activate();
+  return { name: name, count: values.length };
+}
+
+// 本期每位同學的訂餐（學生晚自習訂餐表與訂餐查詢頁共用）
+// 來源：訂餐明細中狀態「有效」且日期在目前菜單（MEAL_SDATE～MEAL_EDATE 內有餐費的日子）的列
+// 回傳 { rows: 菜單列, menu, days: recordDays_(menu),
+//        list: [{ cls, seat, name, cells: 每天 [{ item, price, qty }]（空陣列＝不訂餐）, amount, last5, note, email }] }
+// list 依班級、座號排序；姓名、後五碼、備註、Email 取最晚送出的那筆
+function collectStudentOrders_(ss, tz) {
   const rows = readMenu_(ss);
   const menu = orderMenu_(rows);
-  if (!menu.length) throw new Error('餐點一覽表沒有可訂購的餐點');
   const days = recordDays_(menu);
   const dayIndex = {};                               // ymd -> 第幾個日期欄
   days.forEach((d, i) => { dayIndex[menu[d.idx[0]].key.split('|')[0]] = i; });
@@ -676,33 +667,15 @@ function buildStudentOrders_(ss, tz) {
       const item = String(r[D.ITEM - 1] || '').trim();
       const q = Number(r[D.QTY - 1]) || 0;
       if (item && item !== NO_ORDER && q > 0) {
-        s.cells[di].push(`${item}($${Number(r[D.PRICE - 1]) || 0}) x ${q}`);   // 餐點($售價) x 份數
+        s.cells[di].push({ item: item, price: Number(r[D.PRICE - 1]) || 0, qty: q });
         s.amount += Number(r[D.AMOUNT - 1]) || 0;
       }
     });
   }
 
-  // 2) 組成表格（依班級、座號排序）
   const list = Object.keys(students).map(k => students[k]).sort((a, b) =>
     a.cls < b.cls ? -1 : a.cls > b.cls ? 1 : Number(a.seat) - Number(b.seat));
-  const header = recordHeader_(menu);
-  const values = list.map(s => {
-    let last5 = s.last5;
-    if (/^\d{1,4}$/.test(last5)) last5 = ('00000' + last5).slice(-5);   // 數字被吃掉的開頭 0 補回
-    return [s.cls, Number(s.seat), safeText_(s.name)].concat(
-      s.cells.map(c => c.length ? safeText_(c.join('\n')) : NO_ORDER),   // 一列一項餐點
-      [last5 ? "'" + last5 : '', s.amount, safeText_(s.note), safeText_(s.email)]);
-  });
-
-  // 3) 分頁：已存在就清空重建，沒有就新增
-  const tag = menuRangeTag_(rows);
-  const name = tag + STUDENT_SHEET_SUFFIX;
-  const sh = writeStudentSheet_(ss, name, header, values);
-  if (values.length) sh.getRange(2, 4, values.length, days.length).setWrap(true);   // 日期欄多項餐點時自動換行
-  for (let i = 0; i < days.length; i++) sh.setColumnWidth(4 + i, 150);
-  sh.setColumnWidth(4 + days.length + 2, 320);       // 備註欄
-  sh.activate();
-  return { name: name, count: values.length };
+  return { rows: rows, menu: menu, days: days, list: list };
 }
 
 // 學生名單類分頁的共用寫法：已存在就清空重建，沒有就新增；

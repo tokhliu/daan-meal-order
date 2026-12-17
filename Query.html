@@ -4,81 +4,55 @@
   <base target="_top">
   <style>
     body { font-family: "Microsoft JhengHei", Arial, sans-serif; background: #f8e8e8; margin: 0; padding: 16px; color: #202124; }
-    .container { max-width: 640px; margin: 0 auto; }
-    .card { background: #fff; border-radius: 8px; padding: 20px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); border-top: 8px solid #d93025; }
-    .card.normal { border-top: none; }
-    h1 { font-size: 22px; margin: 0 0 8px 0; }
+    .card { background: #fff; border-radius: 8px; padding: 16px 20px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); border-top: 8px solid #d93025; }
+    h1 { font-size: 22px; margin: 0 0 6px 0; }
     .hint { color: #5f6368; font-size: 14px; margin: 0; }
-    label.field-label { display: block; font-weight: bold; margin-bottom: 8px; font-size: 15px; }
-    .req { color: #d93025; }
-    input[type="text"], input[type="date"] {
-      width: 100%; padding: 10px; border: 1px solid #dadce0; border-radius: 4px; font-size: 15px; box-sizing: border-box;
-      font-family: inherit; background: #fff;
-    }
-    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1.4fr; gap: 10px; }
-    .btn-submit { background: #d93025; color: #fff; border: none; padding: 12px 22px; font-size: 16px; font-weight: bold; border-radius: 6px; cursor: pointer; }
-    .btn-submit:disabled { background: #9aa0a6; }
-    .actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
     .msg { margin: 0; color: #5f6368; }
     .msg.error { color: #d93025; white-space: pre-wrap; }
-    .res-title { font-weight: bold; font-size: 16px; margin: 0 0 10px 0; }
-    .res-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    .res-table th { background: #1a237e; color: #fff; padding: 6px 4px; border: 1px solid #999; font-weight: bold; }
-    .res-table td { padding: 6px 4px; border: 1px solid #ccc; text-align: center; overflow-wrap: anywhere; }
-    .res-table td.item { text-align: left; }
-    .res-table tr.no-order td { color: #9aa0a6; }
-    .res-table tr.sum td { font-weight: bold; background: #fff8e1; }
-    .home-link { display: inline-block; margin-top: 4px; color: #1967d2; }
+
+    /* 一位同學一列、一天一欄；左邊班級、座號、姓名三欄捲動時固定 */
+    .table-wrap { overflow-x: auto; background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+    .grid { border-collapse: separate; border-spacing: 0; font-size: 14px; min-width: 100%; }
+    .grid th, .grid td { border-right: 1px solid #ddd; border-bottom: 1px solid #ddd; padding: 10px 8px; text-align: center; vertical-align: middle; background: #fff; }
+    .grid th { background: #5b3f86; color: #fff; font-weight: bold; white-space: nowrap; }
+    .grid th.vendor { background: #6f55a0; font-weight: normal; padding: 6px 8px; }   /* 第二列：店家 */
+    .grid td.cell { min-width: 96px; line-height: 1.5; }
+    .grid td.none { color: #c62828; }
+    .grid tr.band td { background: #fff3d6; }
+    .grid .c1, .grid .c2, .grid .c3 { position: sticky; z-index: 1; }
+    .grid th.c1, .grid th.c2, .grid th.c3 { z-index: 2; }
+    .grid .c1 { left: 0; width: 44px; min-width: 44px; }
+    .grid .c2 { left: 61px; width: 40px; min-width: 40px; }
+    .grid .c3 { left: 118px; width: 64px; min-width: 64px; white-space: nowrap; }
+    .home-link { display: inline-block; margin-top: 14px; color: #1967d2; }
   </style>
 </head>
 <body>
-<div class="container">
   <div class="card">
-    <h1>🔍 訂餐查詢</h1>
-    <p class="hint">輸入班級和座號查詢訂餐內容與金額。日期不填時，列出本期所有日期。</p>
+    <h1>🔍 本期訂餐查詢</h1>
+    <p class="hint" id="range">載入中 ...</p>
   </div>
 
-  <form class="card normal" id="query-form" onsubmit="doQuery(event)">
-    <div class="grid-3">
-      <div>
-        <label class="field-label">班級 <span class="req">*</span></label>
-        <input type="text" id="className" inputmode="numeric" maxlength="3" placeholder="例:902" autocomplete="off" required
-          oninput="this.value = toHalf(this.value).replace(/[^0-9]/g, '')">
-      </div>
-      <div>
-        <label class="field-label">座號 <span class="req">*</span></label>
-        <input type="text" id="seatNo" inputmode="numeric" maxlength="3" placeholder="例:4" autocomplete="off" required
-          oninput="this.value = toHalf(this.value).replace(/[^0-9]/g, '').replace(/^0+/, '')">
-      </div>
-      <div>
-        <label class="field-label">日期（選填）</label>
-        <input type="date" id="date">
-      </div>
-    </div>
-    <div class="actions">
-      <p class="msg" id="msg"></p>
-      <button type="submit" class="btn-submit" id="query-btn">查詢</button>
-    </div>
-  </form>
-
-  <div class="card normal" id="result" style="display:none;">
-    <p class="res-title" id="res-title"></p>
-    <div style="overflow-x:auto;">
-      <table class="res-table">
-        <thead><tr><th>日期</th><th>店家</th><th>餐點</th><th>單價</th><th>份數</th><th>金額</th></tr></thead>
-        <tbody id="res-body"></tbody>
-      </table>
-    </div>
+  <p class="msg" id="msg"></p>
+  <div class="table-wrap" id="result" style="display:none;">
+    <table class="grid">
+      <thead><tr id="head"></tr><tr id="head2"></tr></thead>
+      <tbody id="body"></tbody>
+    </table>
   </div>
 
   <a class="home-link" href="<?= homeUrl ?>" target="_top">← 回訂餐首頁</a>
-</div>
 
 <script>
-  // 全形數字轉半形
-  function toHalf(v) {
-    return String(v).replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFF10 + 48));
-  }
+  window.onload = function() {
+    google.script.run
+      .withSuccessHandler(showResult)
+      .withFailureHandler(err => {
+        document.getElementById('range').textContent = '';
+        setMsg('載入失敗：' + err.message, true);
+      })
+      .queryOrders();
+  };
 
   function setMsg(text, isError) {
     const el = document.getElementById('msg');
@@ -86,50 +60,53 @@
     el.className = 'msg' + (isError ? ' error' : '');
   }
 
-  function doQuery(e) {
-    e.preventDefault();
-    const btn = document.getElementById('query-btn');
-    btn.disabled = true;
-    setMsg('查詢中 ...');
-    document.getElementById('result').style.display = 'none';
-    google.script.run
-      .withSuccessHandler(res => { btn.disabled = false; showResult(res); })
-      .withFailureHandler(err => { btn.disabled = false; setMsg('查詢失敗：' + err.message, true); })
-      .queryOrders({
-        className: document.getElementById('className').value.trim(),
-        seatNo: document.getElementById('seatNo').value.trim(),
-        date: document.getElementById('date').value
-      });
-  }
-
   // 一律用 textContent 放資料，不拼 HTML
-  function addRow(tbody, cells, cls) {
-    const tr = document.createElement('tr');
-    if (cls) tr.className = cls;
-    cells.forEach((c, i) => {
-      const td = document.createElement('td');
-      td.textContent = c;
-      if (i === 2) td.className = 'item';
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
+  function cell(tag, text, cls) {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
   }
 
   function showResult(res) {
-    if (!res.rows.length) {
-      setMsg(res.title + '：查無有效訂餐資料');
-      return;
-    }
-    setMsg('');
-    document.getElementById('res-title').textContent = res.title;
-    const tbody = document.getElementById('res-body');
-    tbody.textContent = '';
-    res.rows.forEach(r => {
-      const none = r.qty === 0;
-      addRow(tbody, [r.date, r.vendor, r.item, none ? '' : '$' + r.price, none ? '' : r.qty, none ? '' : '$' + r.amount],
-        none ? 'no-order' : '');
+    document.getElementById('range').textContent =
+      (res.range ? '期間：' + res.range + '。' : '') + '姓名部分遮蔽；格子內為「餐點 x 份數」。';
+    if (!res.days.length) { setMsg('目前沒有本期菜單。'); return; }
+    if (!res.students.length) { setMsg('本期尚無訂餐資料。'); return; }
+
+    // 標題兩列：第一列日期、第二列店家；班級、座號、姓名跨兩列
+    const head = document.getElementById('head'), head2 = document.getElementById('head2');
+    [['班級', 'c1'], ['座號', 'c2'], ['姓名', 'c3']].forEach(([t, c]) => {
+      const th = cell('th', t, c);
+      th.rowSpan = 2;
+      head.appendChild(th);
     });
-    addRow(tbody, ['合計', '', '', '', res.boxes, '$' + res.total], 'sum');
+    res.days.forEach(d => {
+      head.appendChild(cell('th', d.date));
+      head2.appendChild(cell('th', d.vendor, 'vendor'));
+    });
+
+    // 依班級交替底色，方便分辨不同班
+    const body = document.getElementById('body');
+    let band = false, lastCls = null;
+    res.students.forEach(s => {
+      if (lastCls !== null && s.cls !== lastCls) band = !band;
+      lastCls = s.cls;
+      const tr = document.createElement('tr');
+      if (band) tr.className = 'band';
+      tr.appendChild(cell('td', s.cls, 'c1'));
+      tr.appendChild(cell('td', s.seat, 'c2'));
+      tr.appendChild(cell('td', s.name, 'c3'));
+      s.cells.forEach(items => {
+        const td = cell('td', items.length ? '' : '不訂餐', items.length ? 'cell' : 'cell none');
+        items.forEach((t, i) => {             // 同一天多項餐點各占一行
+          if (i) td.appendChild(document.createElement('br'));
+          td.appendChild(document.createTextNode(t));
+        });
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
     document.getElementById('result').style.display = 'block';
   }
 </script>
