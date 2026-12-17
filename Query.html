@@ -10,8 +10,9 @@
     .msg { margin: 0; color: #5f6368; }
     .msg.error { color: #d93025; white-space: pre-wrap; }
 
-    /* 一位同學一列、一天一欄；左邊班級、座號、姓名三欄捲動時固定 */
-    .table-wrap { overflow-x: auto; background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+    /* 一位同學一列、一天一欄；表格在框內上下左右捲動：表頭兩列固定在上方，班級、座號、姓名三欄固定在左邊
+       框的高度由 fitHeight() 依視窗高度設定，所以捲動的是表格框、不是整頁 */
+    .table-wrap { overflow: auto; background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
     .grid { border-collapse: separate; border-spacing: 0; font-size: 14px; min-width: 100%; }
     .grid th, .grid td { border-right: 1px solid #ddd; border-bottom: 1px solid #ddd; padding: 10px 8px; text-align: center; vertical-align: middle; background: #fff; }
     .grid th { background: #5b3f86; color: #fff; font-weight: bold; white-space: nowrap; }
@@ -19,8 +20,9 @@
     .grid td.cell { min-width: 96px; line-height: 1.5; }
     .grid td.none { color: #c62828; }
     .grid tr.band td { background: #fff3d6; }
+    .grid thead th { position: sticky; top: 0; z-index: 2; }   /* 第二列（店家）的 top 由 JS 設成第一列的高度 */
     .grid .c1, .grid .c2, .grid .c3 { position: sticky; z-index: 1; }
-    .grid th.c1, .grid th.c2, .grid th.c3 { z-index: 2; }
+    .grid th.c1, .grid th.c2, .grid th.c3 { z-index: 3; }      /* 左上角：上下、左右捲動都固定，壓在最上層 */
     .grid .c1 { left: 0; width: 44px; min-width: 44px; }
     .grid .c2 { left: 61px; width: 40px; min-width: 40px; }
     .grid .c3 { left: 118px; width: 64px; min-width: 64px; white-space: nowrap; }
@@ -108,6 +110,19 @@
       body.appendChild(tr);
     });
     document.getElementById('result').style.display = 'block';
+
+    // 第二列（店家）固定在第一列（日期）下面
+    const row1 = head.children[3].offsetHeight;
+    Array.from(head2.children).forEach(th => { th.style.top = row1 + 'px'; });
+    fitHeight();
+    window.addEventListener('resize', fitHeight);
+  }
+
+  // 表格框高度＝視窗剩下的高度（扣掉上方說明卡和下方「回訂餐首頁」），至少 240px
+  function fitHeight() {
+    const wrap = document.getElementById('result');
+    const top = wrap.getBoundingClientRect().top + window.scrollY;
+    wrap.style.maxHeight = Math.max(240, window.innerHeight - top - 56) + 'px';
   }
 </script>
 </body>
